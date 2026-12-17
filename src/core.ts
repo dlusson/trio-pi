@@ -814,6 +814,29 @@ export function readLatestWorkflowState(
 	return latest;
 }
 
+
+export interface BranchEntryLike {
+	type?: string;
+	customType?: string;
+	data?: unknown;
+	message?: {
+		role?: string;
+		content?: Array<{ type?: string; id?: string }>;
+	};
+}
+
+export function countToolCallsInResponse(entries: BranchEntryLike[], toolCallId: string): number | undefined {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		if (entry.type !== "message" || entry.message?.role !== "assistant") continue;
+		const content = entry.message.content;
+		if (!Array.isArray(content)) continue;
+		const calls = content.filter((block) => block && block.type === "toolCall");
+		if (calls.some((call) => call.id === toolCallId)) return calls.length;
+	}
+	return undefined;
+}
+
 export interface PrepareRestoredOptions {
 	currentActiveTools: string[];
 	availableTools: AvailableTool[];
@@ -942,7 +965,7 @@ export function buildApprovedHandoffSnapshot(
 	if (params.workflowId !== undefined && params.workflowId !== state.workflowId) {
 		throw new Error("Plan handoff conflicts with the active Trio workflow.");
 	}
-	const taskInput = nonBlankString(params.task, "task");
+	nonBlankString(params.task, "task");
 	const scope = nonBlankString(params.scope, "scope");
 	const exclusions = stringArray(params.exclusions, "exclusions", { allowEmpty: true });
 	const constraints = stringArray(params.constraints, "constraints", { allowEmpty: true });
@@ -996,7 +1019,7 @@ export function buildApprovedHandoffSnapshot(
 		workflowId: state.workflowId,
 		planRevision: planning.planRevision,
 		destination,
-		task: taskInput,
+		task: state.task,
 		scope,
 		exclusions,
 		decisions: planning.decisions.map((decision) => ({
