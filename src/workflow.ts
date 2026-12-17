@@ -466,6 +466,35 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		}, true);
 	}
 
+	async function stopNotApproved(ctx: C, current: TrioWorkflowState, issues: string[], requiredChanges: string[]): Promise<ToolResultContent> {
+		const config = requireConfig();
+		const findings = [...issues];
+		const changes = [...requiredChanges];
+		const outcome: TrioOutcome = {
+			status: "not_approved",
+			reason: "review_round_cap",
+			reviewRound: current.reviewRound,
+			findings,
+			requiredChanges: changes,
+		};
+		invalidatePendingApproval("review cap reached");
+		transitionLock = false;
+		host.abortRun(ctx);
+		const message = [
+			`Trio review round cap (${config.maxReviewRounds}) reached. Outcome: NOT APPROVED — unresolved findings remain.`,
+			`Review round: ${current.reviewRound}`,
+			"Unresolved findings:",
+			...findings.map((finding) => `- ${finding}`),
+			...(changes.length > 0 ? ["Required changes not completed:", ...changes.map((change) => `- ${change}`)] : []),
+		].join("\n");
+		await restoreOriginalState(ctx, message, outcome, "warning");
+		return textResult(message, {
+			phase: "idle",
+			executed: false,
+			outcome,
+		}, true);
+	}
+
 	async function approvalStillValid(pending: PendingApproval, token: number, ctx: C): Promise<{ ok: true } | { ok: false; reason: string }> {
 		if (disposed) return { ok: false, reason: "Trio was shut down" };
 		if (pendingApproval !== pending || pending.token !== token) {
@@ -945,9 +974,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		}
 		const newScope = input.newScope === true;
 		if (config.maxReviewRounds !== undefined && current.reviewRound >= config.maxReviewRounds) {
-			throw new Error(
-				`Maximum review rounds (${config.maxReviewRounds}) reached. Call ${TRANSITION_TOOLS.approve} and report remaining concerns.`,
-			);
+			return stopNotApproved(ctx, current, issues, requiredChanges);
 		}
 
 		if (newScope) {

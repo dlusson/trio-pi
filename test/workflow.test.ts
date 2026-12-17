@@ -935,7 +935,7 @@ test("T8: compaction reminders, valid resume, legacy/malformed entries and stric
 	}
 });
 
-test("T9: reviewer changes require approval, new scope returns to planning, finalization does not interview", async () => {
+test("T9: reviewer changes require approval, new scope returns to planning, cap reports not approved, finalization does not interview", async () => {
 	// Routine correction under approved scope does not require a new UI and updates review round.
 	{
 		const { host, controller, ctx } = setup();
@@ -987,6 +987,61 @@ test("T9: reviewer changes require approval, new scope returns to planning, fina
 		assert.equal(controller.getState()?.phase, "planning");
 		host.ui.pending[0].resolve({ kind: "cancel" });
 		await pending;
+	}
+
+	// Cap reached stops with NOT APPROVED and findings; no instruction to approve, no retry.
+	{
+		const { host, controller, ctx } = setup({ config: testConfig({ maxReviewRounds: 0 }) });
+		await startWorkflow(host, controller, ctx);
+		await delegateAndApprove(host, controller, ctx);
+		await controller.handleSubmitTool({ summary: "Done", testsRun: ["check"], unresolvedIssues: [] }, ctx);
+		assert.equal(controller.getState()?.reviewRound, 0);
+		const reviewerChangesBeforeCap = host.modelChangesTo("prov/reviewer");
+		const executorChangesBeforeCap = host.modelChangesTo("prov/executor");
+		const capResult = await controller.handleRequestChangesTool(
+			{ issues: ["Broken edge case"], requiredChanges: ["Fix edge case"], newScope: false },
+			ctx,
+		);
+		assert.equal(capResult.terminate, true);
+		const outcome = capResult.details?.outcome as Record<string, unknown>;
+		assert.equal(outcome.status, "not_approved");
+		assert.deepEqual(outcome.findings, ["Broken edge case"]);
+		assert.equal(controller.getState()?.active, false);
+		assert.equal(controller.getState()?.outcome?.status, "not_approved");
+		assert.equal(controller.getState()?.phase, "idle");
+		assert.equal(host.activeModel?.model, "original");
+		assert.deepEqual(host.activeTools, ["read", "bash", "edit", "write"]);
+		assert.equal(host.lastStatus(), undefined);
+		const noticeText = host.notifications.map((n) => n.message).join("\n");
+		assert.match(noticeText, /NOT APPROVED/);
+		assert.match(noticeText, /Broken edge case/);
+		assert.doesNotMatch(noticeText, /Call trio_approve|call trio_approve|approve and report/i);
+		assert.equal(capResult.content[0].text.includes("NOT APPROVED"), true);
+		assert.equal(host.modelChangesTo("prov/reviewer"), reviewerChangesBeforeCap);
+		// Reviewer approval was never invoked; no transition back to execution.
+		assert.equal(host.modelChangesTo("prov/executor"), executorChangesBeforeCap);
+		assert.equal(host.ui.presentCalls.length, 1);
+	}
+
+	// Cap 1 allows one routine revision, then blocks the second with not approved.
+	{
+		const { host, controller, ctx } = setup({ config: testConfig({ maxReviewRounds: 1 }) });
+		await startWorkflow(host, controller, ctx);
+		await delegateAndApprove(host, controller, ctx);
+		await controller.handleSubmitTool({ summary: "One", testsRun: [], unresolvedIssues: [] }, ctx);
+		await controller.handleRequestChangesTool(
+			{ issues: ["First"], requiredChanges: ["Fix first"], newScope: false },
+			ctx,
+		);
+		assert.equal(controller.getState()?.phase, "executing");
+		assert.equal(controller.getState()?.reviewRound, 1);
+		await controller.handleSubmitTool({ summary: "Two", testsRun: [], unresolvedIssues: [] }, ctx);
+		const capped = await controller.handleRequestChangesTool(
+			{ issues: ["Second"], requiredChanges: ["Fix second"], newScope: false },
+			ctx,
+		);
+		assert.equal((capped.details?.outcome as Record<string, unknown>).status, "not_approved");
+		assert.equal(controller.getState()?.active, false);
 	}
 
 	// Successful review approval -> finalizing, no interview restart, agent_end restores original state.
