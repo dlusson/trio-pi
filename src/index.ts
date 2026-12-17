@@ -1,32 +1,32 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
-	ExtensionCommandContext,
 	ExtensionContext,
-	SessionEntry,
+	ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { Container, fuzzyFilter, getKeybindings, Input, Spacer, Text } from "@earendil-works/pi-tui";
+import { Container, fuzzyFilter, getKeybindings, Input, Key, matchesKey, Spacer, Text, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
-	TRIO_STATE_ENTRY,
-	getPhaseInstructions,
-	getToolsForPhase,
-	mergeTrioConfig,
-	readLatestWorkflowState,
+	PLANNING_TOOLS,
 	TRANSITION_TOOLS,
+	mergeTrioConfig,
 	type TrioConfig,
-	type TrioPhase,
 	type TrioRoleConfig,
-	type TrioWorkflowState,
-	type OriginalSessionState,
 } from "./core.ts";
+import {
+	createTrioController,
+	type PlanApprovalResponse,
+	type ToolResultContent,
+	type TrioRuntimeHost,
+} from "./workflow.ts";
 
 const CONFIG_FILE_NAME = "trio.json";
-const TRANSITION_TOOL_NAMES = new Set<string>(Object.values(TRANSITION_TOOLS));
+const APPROVAL_OPTIONS = ["Approve and execute", "Revise", "Cancel"] as const;
+// Non-TUI selectors start on their first option, so put the safe cancellation default first there.
+const RPC_APPROVAL_OPTIONS = ["Cancel", "Revise", "Approve and execute"] as const;
 
 function readJsonFile(path: string): unknown {
 	try {
@@ -198,11 +198,7 @@ async function chooseModel(
 export default function trioExtension(pi: ExtensionAPI) {
 	let config: TrioConfig | undefined;
 	let configPaths: string[] = [];
-	let state: TrioWorkflowState | undefined;
 	let toolsRegistered = false;
-	// Phase framing is injected once per phase entry, not every turn. Re-injecting
-	// each turn makes the model re-narrate its role ("I'm the executor…") endlessly.
-	let announcedPhaseKey: string | undefined;
 
 	function requireConfig(): TrioConfig {
 		if (!config) throw new Error("Trio is not configured. Run /trio setup.");
@@ -277,129 +273,304 @@ export default function trioExtension(pi: ExtensionAPI) {
 		return runOnboarding(ctx);
 	}
 
-	function persistState(): void {
-		if (state) pi.appendEntry(TRIO_STATE_ENTRY, state);
-	}
-
-	function updateStatus(ctx: ExtensionContext): void {
-		if (!state?.active) {
+	function setTrioStatus(ctx: ExtensionContext, label: string | undefined): void {
+		if (!label) {
 			ctx.ui.setStatus("trio", undefined);
 			return;
 		}
-		ctx.ui.setStatus("trio", ctx.ui.theme.fg("accent", `trio:${phaseLabel(state.phase)}`));
+		ctx.ui.setStatus("trio", ctx.ui.theme.fg("accent", label));
 	}
 
-	function requirePhase(expected: TrioPhase): TrioWorkflowState {
-		if (!state?.active || state.phase !== expected) {
-			throw new Error(`Trio tool is only valid during the ${expected} phase`);
-		}
-		return state;
+	function mapApprovalChoice(choice: string | undefined): PlanApprovalResponse {
+		if (choice === RPC_APPROVAL_OPTIONS[0]) return { kind: "cancel" };
+		if (choice === RPC_APPROVAL_OPTIONS[1]) return { kind: "revise" };
+		if (choice === RPC_APPROVAL_OPTIONS[2]) return { kind: "approve" };
+		if (choice === undefined) return { kind: "cancel" };
+		return { kind: "invalid", message: `Unexpected choice: ${choice}` };
 	}
 
-	function resolveRole(ctx: ExtensionContext, role: TrioRoleConfig) {
-		const model = ctx.modelRegistry.find(role.provider, role.model);
-		if (!model) throw new Error(`Configured Trio model not found: ${role.provider}/${role.model}`);
-		return model;
-	}
+	async function presentPlanApproval(
+		ctx: ExtensionToolContext | ExtensionContext,
+		displayText: string,
+		signal: AbortSignal,
+	): Promise<PlanApprovalResponse> {
+		if (!ctx.hasUI) return { kind: "no_ui" };
+		if (ctx.mode === "tui") {
+			try {
+				const result = await ctx.ui.custom<PlanApprovalResponse | null>((tui, theme, keybindings, done) => {
+					const options: Array<{ label: string; response: PlanApprovalResponse }> = [
+						{ label: APPROVAL_OPTIONS[0], response: { kind: "approve" } },
+						{ label: APPROVAL_OPTIONS[1], response: { kind: "revise" } },
+						{ label: APPROVAL_OPTIONS[2], response: { kind: "cancel" } },
+					];
+					let selected = 2; // Cancellation is the safe default.
+					let wrappedLines: string[] = [];
+					let wrappedWidth = 0;
+					let scroll = 0;
+					const terminalRows = (tui as { terminal?: { rows?: number } }).terminal?.rows ?? 24;
+					const maxPlanLines = Math.max(3, Math.min(16, terminalRows - 8));
+					let finished = false;
+					const finish = (response: PlanApprovalResponse | null) => {
+						if (finished) return;
+						finished = true;
+						signal.removeEventListener("abort", onAbort);
+						done(response);
+					};
+					const onAbort = () => finish({ kind: "cancel" });
+					signal.addEventListener("abort", onAbort, { once: true });
+					if (signal.aborted) queueMicrotask(onAbort);
 
-	async function selectRole(ctx: ExtensionContext, role: TrioRoleConfig): Promise<void> {
-		const model = resolveRole(ctx, role);
-		const usage = ctx.getContextUsage();
-		if (usage && usage.tokens >= model.contextWindow * 0.95) {
-			throw new Error(
-				`Cannot switch to ${role.provider}/${role.model}: current context uses ${usage.tokens} tokens, near its ${model.contextWindow}-token limit`,
-			);
-		}
-
-		if (ctx.model?.provider !== model.provider || ctx.model.id !== model.id) {
-			const selected = await pi.setModel(model);
-			if (!selected) throw new Error(`No credentials available for ${role.provider}/${role.model}`);
-		}
-		if (role.thinkingLevel !== undefined) pi.setThinkingLevel(role.thinkingLevel);
-	}
-
-	function activateToolsForPhase(phase: TrioPhase): void {
-		if (!state) return;
-		const available = pi.getAllTools().map((tool) => tool.name);
-		pi.setActiveTools(getToolsForPhase(phase, state.original.tools, available));
-	}
-
-	async function enterPhase(phase: Exclude<TrioPhase, "idle">, ctx: ExtensionContext): Promise<void> {
-		if (!state) throw new Error("Trio workflow state is unavailable");
-		const currentConfig = requireConfig();
-		let role = currentConfig.planner;
-		if (phase === "executing") role = currentConfig.executor;
-		if (phase === "reviewing") role = currentConfig.reviewer;
-		await selectRole(ctx, role);
-		state = { ...state, active: true, phase };
-		activateToolsForPhase(phase);
-		persistState();
-		updateStatus(ctx);
-	}
-
-	async function restoreOriginalState(ctx: ExtensionContext, message?: string): Promise<void> {
-		if (!state) return;
-		announcedPhaseKey = undefined;
-		const original = state.original;
-		state = { ...state, active: false, phase: "idle" };
-
-		const available = pi.getAllTools().map((tool) => tool.name);
-		pi.setActiveTools(getToolsForPhase("idle", original.tools, available));
-
-		if (original.model) {
-			const model = ctx.modelRegistry.find(original.model.provider, original.model.model);
-			if (!model) {
-				ctx.ui.notify(
-					`Could not restore model ${original.model.provider}/${original.model.model}: model not found`,
-					"warning",
-				);
-			} else if (!(await pi.setModel(model))) {
-				ctx.ui.notify(
-					`Could not restore model ${original.model.provider}/${original.model.model}: credentials unavailable`,
-					"warning",
-				);
+					const ensureWrapped = (width: number) => {
+						if (width === wrappedWidth) return;
+						wrappedWidth = width;
+						wrappedLines = wrapTextWithAnsi(displayText, Math.max(20, width)).split("\n");
+					};
+					return {
+						render(width: number): string[] {
+							ensureWrapped(width);
+							const maxScroll = Math.max(0, wrappedLines.length - maxPlanLines);
+							if (scroll > maxScroll) scroll = maxScroll;
+							const lines: string[] = [];
+							lines.push(theme.fg("accent", theme.bold("Trio plan approval")));
+							if (wrappedLines.length > maxPlanLines) {
+								lines.push(
+									theme.fg(
+										"dim",
+										`Plan lines ${scroll + 1}-${Math.min(wrappedLines.length, scroll + maxPlanLines)} of ${wrappedLines.length} — PgUp/PgDn to scroll`,
+									),
+								);
+							}
+							lines.push(...wrappedLines.slice(scroll, scroll + maxPlanLines));
+							lines.push("");
+							lines.push(theme.fg("dim", "Choose an action (Cancel is the safe default):"));
+							for (let index = 0; index < options.length; index++) {
+								const prefix = index === selected ? "→ " : "  ";
+								const label = index === selected ? theme.fg("accent", options[index].label) : options[index].label;
+								lines.push(`${prefix}${label}`);
+							}
+							lines.push(theme.fg("dim", "↑↓ select · Enter confirm · Esc cancel · PgUp/PgDn scroll plan"));
+							return lines;
+						},
+						invalidate() {
+							wrappedLines = [];
+							wrappedWidth = 0;
+						},
+						dispose() {
+							signal.removeEventListener("abort", onAbort);
+						},
+						handleInput(data: string) {
+							if (keybindings.matches(data, "tui.select.up")) {
+								selected = selected === 0 ? options.length - 1 : selected - 1;
+							} else if (keybindings.matches(data, "tui.select.down")) {
+								selected = selected === options.length - 1 ? 0 : selected + 1;
+							} else if (keybindings.matches(data, "tui.select.confirm")) {
+								finish(options[selected].response);
+								return;
+							} else if (keybindings.matches(data, "tui.select.cancel")) {
+								finish({ kind: "cancel" });
+								return;
+							} else if (matchesKey(data, Key.pageDown)) {
+								const maxScroll = Math.max(0, wrappedLines.length - maxPlanLines);
+								scroll = Math.min(maxScroll, scroll + maxPlanLines);
+							} else if (matchesKey(data, Key.pageUp)) {
+								scroll = Math.max(0, scroll - maxPlanLines);
+							} else if (matchesKey(data, Key.home)) {
+								scroll = 0;
+							} else if (matchesKey(data, Key.end)) {
+								scroll = Math.max(0, wrappedLines.length - maxPlanLines);
+							}
+							tui.requestRender();
+						},
+					};
+				});
+				if (!result) return { kind: "cancel" };
+				if (result.kind === "approve" || result.kind === "revise" || result.kind === "cancel") return result;
+				return { kind: "invalid", message: "Unknown approval selection" };
+			} catch (error) {
+				return { kind: "error", message: error instanceof Error ? error.message : String(error) };
 			}
 		}
-		pi.setThinkingLevel(original.thinkingLevel);
-		persistState();
-		updateStatus(ctx);
-		if (message) ctx.ui.notify(message, "info");
+
+		try {
+			const choice = await ctx.ui.select(displayText, [...RPC_APPROVAL_OPTIONS], {
+				blockedKind: "permission",
+				signal,
+			});
+			return mapApprovalChoice(choice);
+		} catch (error) {
+			return { kind: "error", message: error instanceof Error ? error.message : String(error) };
+		}
 	}
+
+	async function collectRevisionFeedback(ctx: ExtensionContext, signal: AbortSignal): Promise<string | undefined> {
+		if (signal.aborted || !ctx.hasUI) return undefined;
+		try {
+			const feedback = await ctx.ui.editor("Trio plan revision — describe what to change", "");
+			if (signal.aborted) return undefined;
+			return feedback;
+		} catch {
+			return undefined;
+		}
+	}
+
+	function toPiToolResult(result: ToolResultContent) {
+		return {
+			content: result.content,
+			details: result.details ?? {},
+			...(result.terminate ? { terminate: true } : {}),
+			...(result.isError ? { isError: true } : {}),
+		};
+	}
+
+	const host: TrioRuntimeHost<ExtensionContext> = {
+		getConfig: () => config,
+		ensureToolsRegistered: () => ensureToolsRegistered(),
+		getAllTools: () => pi.getAllTools(),
+		getActiveTools: () => pi.getActiveTools(),
+		setActiveTools: (names) => pi.setActiveTools(names),
+		getActiveModel: (ctx) => (ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined),
+		findModel: (ctx, provider, model) => {
+			const found = ctx.modelRegistry.find(provider, model);
+			if (!found) return undefined;
+			return { provider: found.provider, model: found.id, contextWindow: found.contextWindow };
+		},
+		setModel: async (ctx, ref) => {
+			const model = ctx.modelRegistry.find(ref.provider, ref.model);
+			if (!model) return false;
+			return await pi.setModel(model);
+		},
+		getThinkingLevel: () => pi.getThinkingLevel() as ReturnType<typeof pi.getThinkingLevel>,
+		setThinkingLevel: (level) => pi.setThinkingLevel(level as Parameters<typeof pi.setThinkingLevel>[0]),
+		getContextUsage: (ctx) => {
+			const usage = ctx.getContextUsage();
+			return usage ? { tokens: usage.tokens, contextWindow: usage.contextWindow } : undefined;
+		},
+		appendEntry: (customType, data) => pi.appendEntry(customType, data),
+		readBranchEntries: (ctx) => ctx.sessionManager.getBranch() as unknown as ReturnType<TrioRuntimeHost<ExtensionContext>["readBranchEntries"]>,
+		getSessionIdentity: (ctx) => ({
+			sessionId: ctx.sessionManager.getSessionId(),
+			branchLeafId: ctx.sessionManager.getLeafId(),
+		}),
+		notify: (ctx, message, type = "info") => ctx.ui.notify(message, type),
+		setStatus: (ctx, label) => setTrioStatus(ctx, label),
+		hasUI: (ctx) => ctx.hasUI,
+		presentPlanApproval: (ctx, _snapshot, displayText, signal) => presentPlanApproval(ctx, displayText, signal),
+		collectRevisionFeedback: (ctx, signal) => collectRevisionFeedback(ctx, signal),
+		abortRun: (ctx) => {
+			try {
+				ctx.abort();
+			} catch {
+				// Aborting an already-idle run is a no-op.
+			}
+		},
+		sendWorkflowStart: (task) => {
+			pi.sendMessage(
+				{
+					customType: "trio-workflow-start",
+					content: `[TRIO WORKFLOW REQUEST]\n${task}`,
+					display: true,
+					details: { task },
+				},
+				{ triggerTurn: true },
+			);
+		},
+	};
+
+	const controller = createTrioController<ExtensionContext>(host);
 
 	function ensureToolsRegistered(): void {
 		if (toolsRegistered) return;
 		toolsRegistered = true;
 
 		pi.registerTool({
-			name: TRANSITION_TOOLS.delegate,
-			label: "Delegate to Trio Executor",
+			name: PLANNING_TOOLS.round,
+			label: "Record Trio Planning Round",
 			description:
-				"Hand the approved implementation plan to the configured Trio executor model. Call this as the only tool in the response.",
-			promptSnippet: "Switch from Trio planning to execution with a structured implementation plan.",
+				"Record one round of independent, material planning questions with stable IDs, then stop and wait for the user's actual reply. The plan is not approved by asking questions.",
+			promptSnippet: "Record an interview round of independent planning questions and wait for the user.",
 			promptGuidelines: [
-				`Use ${TRANSITION_TOOLS.delegate} only after planning is complete, and call it as the only tool in the response.`,
+				`Use ${PLANNING_TOOLS.round} as the only tool call in its response after investigating, then stop and wait for the user's actual reply.`,
+			],
+			parameters: Type.Object({
+				questions: Type.Array(
+					Type.Object({
+						id: Type.String({ description: "Stable question ID such as Q1" }),
+						title: Type.String(),
+						question: Type.String(),
+						recommendation: Type.String({ description: "Recommendation phrased so yes accepts it, plus the trade-off" }),
+						dependsOn: Type.Optional(Type.Array(Type.String())),
+					}),
+					{ minItems: 1 },
+				),
+			}),
+			defaultActive: false,
+			executionMode: "sequential",
+			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+				return toPiToolResult(await controller.handlePlanRoundTool(params, ctx));
+			},
+		});
+
+		pi.registerTool({
+			name: PLANNING_TOOLS.resolve,
+			label: "Record Trio Interview Answers",
+			description:
+				"After a genuine new user reply, record the user's answered, unanswered and obsolete decisions for the current round. Never invent or simulate answers.",
+			promptSnippet: "Record the user's answers to the current Trio interview round.",
+			promptGuidelines: [
+				`Use ${PLANNING_TOOLS.resolve} only after a genuine new user turn replies to ${PLANNING_TOOLS.round}; preserve unanswered questions and mark obsolete branches.`,
+			],
+			parameters: Type.Object({
+				updates: Type.Array(
+					Type.Object({
+						questionId: Type.String(),
+						status: Type.Union([Type.Literal("answered"), Type.Literal("unanswered"), Type.Literal("obsolete")]),
+						decision: Type.Optional(Type.String({ description: "Required when status is answered" })),
+						note: Type.Optional(Type.String()),
+					}),
+					{ minItems: 1 },
+				),
+			}),
+			defaultActive: false,
+			executionMode: "sequential",
+			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+				return toPiToolResult(await controller.handlePlanResolveTool(params, ctx));
+			},
+		});
+
+		pi.registerTool({
+			name: TRANSITION_TOOLS.delegate,
+			label: "Propose Trio Plan for Approval",
+			description:
+				"Validate the complete plan and show the frozen handoff snapshot to the user in Pi's UI for explicit Approve and execute, Revise, or Cancel. Calling this tool never executes anything without deliberate user approval.",
+			promptSnippet: "Propose the complete implementation plan and wait for explicit user approval in the Trio approval dialog.",
+			promptGuidelines: [
+				`Use ${TRANSITION_TOOLS.delegate} as the only tool call in its response once no material planning decisions remain; a chat reply is not approval.`,
 			],
 			parameters: Type.Object({
 				task: Type.String({ description: "The concrete implementation task" }),
+				scope: Type.String({ description: "Agreed scope of the implementation" }),
+				exclusions: Type.Array(Type.String(), { description: "Work explicitly excluded from this plan" }),
+				decisions: Type.Array(
+					Type.Object({
+						questionId: Type.String(),
+						decision: Type.String({ description: "Copy the recorded user decision exactly" }),
+					}),
+					{ description: "Every recorded settled decision" },
+				),
+				constraints: Type.Array(Type.String(), { description: "Constraints the executor must respect" }),
 				plan: Type.Array(Type.String(), { minItems: 1, description: "Ordered implementation steps" }),
 				acceptanceCriteria: Type.Array(Type.String(), {
 					minItems: 1,
 					description: "Observable conditions that must be satisfied",
 				}),
-				relevantFiles: Type.Optional(Type.Array(Type.String(), { description: "Likely relevant file paths" })),
+				relevantFiles: Type.Array(Type.String(), { description: "Likely relevant file paths" }),
+				openQuestions: Type.Optional(Type.Array(Type.String(), { description: "Must be empty when requesting approval" })),
+				workflowId: Type.Optional(Type.String()),
 			}),
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				requirePhase("planning");
-				await enterPhase("executing", ctx);
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Execution delegated. Implement the following plan, validate it, then call ${TRANSITION_TOOLS.submit}.\n\nTask: ${params.task}\n\nPlan:\n${params.plan.map((step, index) => `${index + 1}. ${step}`).join("\n")}\n\nAcceptance criteria:\n${params.acceptanceCriteria.map((criterion) => `- ${criterion}`).join("\n")}${params.relevantFiles?.length ? `\n\nRelevant files:\n${params.relevantFiles.map((file) => `- ${file}`).join("\n")}` : ""}`,
-						},
-					],
-					details: { phase: "executing", plan: params.plan },
-				};
+			defaultActive: false,
+			executionMode: "sequential",
+			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+				return toPiToolResult(await controller.handleDelegateTool(params, ctx, signal));
 			},
 		});
 
@@ -417,18 +588,10 @@ export default function trioExtension(pi: ExtensionAPI) {
 				testsRun: Type.Array(Type.String(), { description: "Tests or checks run, including outcomes" }),
 				unresolvedIssues: Type.Optional(Type.Array(Type.String(), { description: "Known blockers or remaining risks" })),
 			}),
+			defaultActive: false,
+			executionMode: "sequential",
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				requirePhase("executing");
-				await enterPhase("reviewing", ctx);
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Executor submitted work for review.\n\nSummary:\n${params.summary}\n\nValidation:\n${params.testsRun.length ? params.testsRun.map((test) => `- ${test}`).join("\n") : "- None reported"}${params.unresolvedIssues?.length ? `\n\nUnresolved issues:\n${params.unresolvedIssues.map((issue) => `- ${issue}`).join("\n")}` : ""}`,
-						},
-					],
-					details: { phase: "reviewing", reviewRound: state?.reviewRound ?? 0 },
-				};
+				return toPiToolResult(await controller.handleSubmitTool(params, ctx));
 			},
 		});
 
@@ -436,37 +599,24 @@ export default function trioExtension(pi: ExtensionAPI) {
 			name: TRANSITION_TOOLS.revise,
 			label: "Request Trio Changes",
 			description:
-				"Send concrete review findings back to the Trio executor for another implementation pass. Call this as the only tool in the response.",
-			promptSnippet: "Switch from Trio review back to execution with required corrections.",
+				"Send concrete review findings back to the Trio executor for another implementation pass under the existing approved scope, or return to planning for fresh approval when the required work changes scope. Call this as the only tool in the response.",
+			promptSnippet: "Switch from Trio review back to execution with required corrections, or back to planning for new scope.",
 			promptGuidelines: [
-				`Use ${TRANSITION_TOOLS.revise} only for verified review findings, and call it as the only tool in the response.`,
+				`Use ${TRANSITION_TOOLS.revise} only for verified review findings, and call it as the only tool in the response. Set newScope true when the changes alter the approved scope, decisions or acceptance criteria.`,
 			],
 			parameters: Type.Object({
 				issues: Type.Array(Type.String(), { minItems: 1, description: "Specific review findings" }),
 				requiredChanges: Type.Array(Type.String(), { minItems: 1, description: "Concrete corrections required" }),
+				newScope: Type.Optional(
+					Type.Boolean({
+						description: "True when corrections change the approved scope, decisions or acceptance criteria; requires fresh user approval in planning.",
+					}),
+				),
 			}),
+			defaultActive: false,
+			executionMode: "sequential",
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				const current = requirePhase("reviewing");
-				const currentConfig = requireConfig();
-				if (
-					currentConfig.maxReviewRounds !== undefined &&
-					current.reviewRound >= currentConfig.maxReviewRounds
-				) {
-					throw new Error(
-						`Maximum review rounds (${currentConfig.maxReviewRounds}) reached. Call ${TRANSITION_TOOLS.approve} and report remaining concerns.`,
-					);
-				}
-				state = { ...current, reviewRound: current.reviewRound + 1 };
-				await enterPhase("executing", ctx);
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Review requested another implementation pass. Address every required change, re-run validation, then call ${TRANSITION_TOOLS.submit}.\n\nIssues:\n${params.issues.map((issue) => `- ${issue}`).join("\n")}\n\nRequired changes:\n${params.requiredChanges.map((change) => `- ${change}`).join("\n")}`,
-						},
-					],
-					details: { phase: "executing", reviewRound: state?.reviewRound ?? 0 },
-				};
+				return toPiToolResult(await controller.handleRequestChangesTool(params, ctx));
 			},
 		});
 
@@ -474,7 +624,7 @@ export default function trioExtension(pi: ExtensionAPI) {
 			name: TRANSITION_TOOLS.approve,
 			label: "Approve Trio Work",
 			description:
-				"Approve the reviewed implementation and move to the planner's final user-facing response. Call this as the only tool in the response.",
+				"Record the reviewer's verdict that the reviewed implementation is approved and move to the planner's final user-facing response. Call this as the only tool in the response.",
 			promptSnippet: "Approve Trio implementation and prepare the final response.",
 			promptGuidelines: [
 				`Use ${TRANSITION_TOOLS.approve} only after reviewing the actual changes, and call it as the only tool in the response.`,
@@ -483,60 +633,12 @@ export default function trioExtension(pi: ExtensionAPI) {
 				summary: Type.String({ description: "Review conclusion" }),
 				remainingConcerns: Type.Optional(Type.Array(Type.String(), { description: "Caveats to disclose to the user" })),
 			}),
+			defaultActive: false,
+			executionMode: "sequential",
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				requirePhase("reviewing");
-				await enterPhase("finalizing", ctx);
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Review approved. Now provide the final response to the user.\n\nReview conclusion:\n${params.summary}${params.remainingConcerns?.length ? `\n\nRemaining concerns:\n${params.remainingConcerns.map((concern) => `- ${concern}`).join("\n")}` : ""}`,
-						},
-					],
-					details: { phase: "finalizing", reviewRound: state?.reviewRound ?? 0 },
-				};
+				return toPiToolResult(await controller.handleApproveTool(params, ctx));
 			},
 		});
-	}
-
-	async function startWorkflow(task: string, ctx: ExtensionCommandContext): Promise<void> {
-		if (state?.active) {
-			ctx.ui.notify(`Trio is already active in the ${state.phase} phase. Use /trio stop first.`, "warning");
-			return;
-		}
-
-		const currentConfig = await ensureConfigured(ctx);
-		if (!currentConfig) return;
-		announcedPhaseKey = undefined;
-		resolveRole(ctx, currentConfig.planner);
-		resolveRole(ctx, currentConfig.executor);
-		resolveRole(ctx, currentConfig.reviewer);
-
-		const original: OriginalSessionState = {
-			model: ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined,
-			thinkingLevel: pi.getThinkingLevel(),
-			tools: pi.getActiveTools(),
-		};
-		ensureToolsRegistered();
-		state = {
-			version: 1,
-			active: true,
-			phase: "planning",
-			task,
-			reviewRound: 0,
-			original,
-		};
-
-		try {
-			await enterPhase("planning", ctx);
-		} catch (error) {
-			state = undefined;
-			pi.setActiveTools(original.tools);
-			throw error;
-		}
-
-		pi.sendUserMessage(`[TRIO WORKFLOW REQUEST]\n${task}`);
-		await ctx.waitForIdle();
 	}
 
 	pi.registerCommand("trio", {
@@ -554,14 +656,19 @@ export default function trioExtension(pi: ExtensionAPI) {
 			}
 
 			if (input === "status") {
-				if (!state?.active) {
+				const current = controller.getState();
+				if (!current?.active) {
 					ctx.ui.notify("Trio is idle. Transition tools are not active.", "info");
 					return;
 				}
 				const maxReviewRounds = requireConfig().maxReviewRounds;
 				const reviewRounds =
-					maxReviewRounds === undefined ? `${state.reviewRound}` : `${state.reviewRound}/${maxReviewRounds}`;
-				ctx.ui.notify(`Trio phase: ${state.phase}; review rounds used: ${reviewRounds}`, "info");
+					maxReviewRounds === undefined ? `${current.reviewRound}` : `${current.reviewRound}/${maxReviewRounds}`;
+				const planningInfo =
+					current.phase === "planning" && current.planning
+						? `; planning: ${current.planning.substate} (round ${current.planning.round}, ${current.planning.openQuestions.length} open, ${current.planning.decisions.length} settled)`
+						: "";
+				ctx.ui.notify(`Trio phase: ${current.phase}${planningInfo}; review rounds used: ${reviewRounds}`, "info");
 				return;
 			}
 
@@ -581,7 +688,7 @@ export default function trioExtension(pi: ExtensionAPI) {
 			}
 
 			if (input === "setup") {
-				if (state?.active) {
+				if (controller.getState()?.active) {
 					ctx.ui.notify("Stop the active Trio workflow before changing its models.", "warning");
 					return;
 				}
@@ -594,15 +701,9 @@ export default function trioExtension(pi: ExtensionAPI) {
 			}
 
 			if (input === "stop") {
-				if (!state?.active) {
-					ctx.ui.notify("Trio is already idle.", "info");
-					return;
-				}
-				if (!ctx.isIdle()) {
-					ctx.abort();
-					await ctx.waitForIdle();
-				}
-				await restoreOriginalState(ctx, "Trio stopped; previous model and tools restored.");
+				const wasActive = controller.getState()?.active === true;
+				await controller.stopWorkflow(ctx);
+				if (wasActive && !ctx.isIdle()) await ctx.waitForIdle();
 				return;
 			}
 
@@ -614,50 +715,53 @@ export default function trioExtension(pi: ExtensionAPI) {
 
 			try {
 				await ctx.waitForIdle();
-				await startWorkflow(task, ctx);
+				const currentConfig = await ensureConfigured(ctx);
+				if (!currentConfig) return;
+				const started = await controller.startWorkflow(task, ctx);
+				if (started) await ctx.waitForIdle();
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 			}
 		},
 	});
 
-	pi.on("tool_call", (event, ctx) => {
-		if (!TRANSITION_TOOL_NAMES.has(event.toolName)) return;
-		const count = getToolCallCount(ctx, event.toolCallId);
-		if (count !== undefined && count > 1) {
-			return {
-				block: true,
-				reason: `${event.toolName} must be the only tool call in its response. Finish the other calls, then retry the transition alone.`,
-			};
-		}
+	pi.on("tool_call", (event, ctx) => controller.handleToolCall(event, ctx));
+
+	pi.on("context", async (event) => {
+		const result = controller.handleContext(event.messages as Parameters<typeof controller.handleContext>[0]);
+		return result ? { messages: result.messages as unknown as typeof event.messages } : undefined;
 	});
 
-	pi.on("context", (event) => {
-		if (!state?.active || !config) return;
-		const phaseKey = `${state.phase}:${state.reviewRound}`;
-		if (phaseKey === announcedPhaseKey) return;
-		const instructions = getPhaseInstructions(state, config);
-		if (!instructions) return;
-		announcedPhaseKey = phaseKey;
-		const phaseMessage: AgentMessage = {
-			role: "custom",
-			customType: "trio-phase",
-			content: instructions,
-			display: false,
-			timestamp: Date.now(),
-		};
-		return { messages: [...event.messages, phaseMessage] };
+	pi.on("before_agent_start", (event, ctx) => {
+		controller.handleBeforeAgentStart({ messageType: event.messageType }, ctx);
 	});
 
 	pi.on("session_compact", () => {
-		// Compaction can summarize away the one-time phase framing; re-announce it once.
-		announcedPhaseKey = undefined;
+		controller.handleCompaction();
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {
-		if (state?.active && state.phase === "finalizing") {
-			await restoreOriginalState(ctx);
-		}
+		await controller.handleAgentEnd(ctx);
+	});
+
+	pi.on("model_select", (_event, ctx) => {
+		controller.handleModelChange(ctx);
+	});
+
+	pi.on("session_before_switch", () => {
+		controller.invalidatePendingApproval("session switch");
+	});
+
+	pi.on("session_before_fork", () => {
+		controller.invalidatePendingApproval("session fork");
+	});
+
+	pi.on("session_tree", async (_event, ctx) => {
+		await controller.handleSessionTree(ctx);
+	});
+
+	pi.on("session_shutdown", () => {
+		controller.handleSessionShutdown();
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -670,16 +774,6 @@ export default function trioExtension(pi: ExtensionAPI) {
 			config = undefined;
 			configPaths = [];
 		}
-
-		state = readLatestWorkflowState(ctx.sessionManager.getBranch() as SessionEntry[]);
-		if (state?.active) {
-			try {
-				ensureToolsRegistered();
-				await enterPhase(state.phase === "idle" ? "planning" : state.phase, ctx);
-			} catch (error) {
-				ctx.ui.notify(`Could not restore Trio workflow: ${error instanceof Error ? error.message : String(error)}`, "error");
-			}
-		}
-		updateStatus(ctx);
+		await controller.handleSessionStart(ctx);
 	});
 }
