@@ -496,6 +496,14 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 	}
 
 	async function approvalStillValid(pending: PendingApproval, token: number, ctx: C): Promise<{ ok: true } | { ok: false; reason: string }> {
+		try {
+			return await checkApprovalStillValid(pending, token, ctx);
+		} catch (error) {
+			return { ok: false, reason: errorText(error) };
+		}
+	}
+
+	async function checkApprovalStillValid(pending: PendingApproval, token: number, ctx: C): Promise<{ ok: true } | { ok: false; reason: string }> {
 		if (disposed) return { ok: false, reason: "Trio was shut down" };
 		if (pendingApproval !== pending || pending.token !== token) {
 			return { ok: false, reason: "The approval request was superseded or cancelled" };
@@ -749,6 +757,14 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		if (signal) signal.removeEventListener("abort", onOuterAbort);
 
 		if (pendingApproval?.token !== token) return staleApprovalResult();
+		if (response === undefined || response === null || typeof response !== "object" || typeof (response as { kind?: unknown }).kind !== "string") {
+			return failClosedApproval(
+				ctx,
+				"Plan approval returned an invalid or empty response; the workflow was stopped without executing.",
+				"cancelled",
+				"invalid_response",
+			);
+		}
 		if (signal?.aborted || abortController.signal.aborted) {
 			return failClosedApproval(
 				ctx,
@@ -923,8 +939,12 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 						planRevision: planningState.planRevision + 1,
 					},
 				};
-				persistState();
-				updateStatus(ctx);
+				try {
+					persistState();
+					updateStatus(ctx);
+				} catch (persistError) {
+					host.notify(ctx, `Trio could not persist the failed transition state: ${errorText(persistError)}`, "warning");
+				}
 			}
 			host.notify(
 				ctx,

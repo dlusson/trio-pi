@@ -458,7 +458,7 @@ export default function trioExtension(pi: ExtensionAPI) {
 		collectRevisionFeedback: (ctx, signal) => collectRevisionFeedback(ctx, signal),
 		abortRun: (ctx) => {
 			try {
-				ctx.abort();
+				if (!ctx.isIdle()) ctx.abort();
 			} catch {
 				// Aborting an already-idle run is a no-op.
 			}
@@ -523,7 +523,7 @@ export default function trioExtension(pi: ExtensionAPI) {
 				updates: Type.Array(
 					Type.Object({
 						questionId: Type.String(),
-						status: Type.Union([Type.Literal("answered"), Type.Literal("unanswered"), Type.Literal("obsolete")]),
+						status: Type.String({ description: 'One of "answered", "unanswered", or "obsolete"' }),
 						decision: Type.Optional(Type.String({ description: "Required when status is answered" })),
 						note: Type.Optional(Type.String()),
 					}),

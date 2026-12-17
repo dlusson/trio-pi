@@ -690,6 +690,18 @@ test("T6: revise keeps feedback and invalidates proposal; cancel, no UI, UI erro
 		assert.match(host.lastNotification()?.message ?? "", /invalid response/i);
 	}
 
+	// Empty/unexpected host response (e.g. timeout translation bug) fails closed.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		host.presentPlanApproval = async () => undefined as unknown as PlanApprovalResponse;
+		const result = await controller.handleDelegateTool(handoffParams(), ctx);
+		assert.equal(result.terminate, true);
+		assert.equal(controller.getState()?.active, false);
+		assert.equal(host.modelChangesTo("prov/executor"), 0);
+		assert.match(host.lastNotification()?.message ?? "", /invalid or empty response/i);
+	}
+
 	// Abort signal while pending
 	{
 		const { host, controller, ctx } = setup();
@@ -751,6 +763,22 @@ test("T7: stop, model change, session change while approval pending and late/dup
 		assert.equal(controller.getState()?.phase, "planning");
 		assert.equal(host.activeModel?.model, "other");
 		assert.ok(host.activeTools.includes(TRANSITION_TOOLS.delegate));
+	}
+
+	// Destination configuration change while pending invalidates the approval.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		const pending = controller.handleDelegateTool(handoffParams(), ctx);
+		host.config = testConfig({ executor: { provider: "prov", model: "other", thinkingLevel: "high" } });
+		host.ui.pending[0].resolve({ kind: "approve" });
+		const result = await pending;
+		assert.equal(result.details?.stale, true);
+		assert.equal(host.modelChangesTo("prov/executor"), 0);
+		assert.equal(host.modelChangesTo("prov/other"), 0);
+		assert.equal(controller.getState()?.phase, "planning");
+		assert.equal(controller.getState()?.approvedHandoff, undefined);
+		assert.equal(controller.getState()?.planning?.planRevision, 1);
 	}
 
 	// Session/branch change while pending
@@ -891,6 +919,84 @@ test("T8: compaction reminders, valid resume, legacy/malformed entries and stric
 		assert.equal(resumed.controller.handleToolCall({ toolName: "edit", toolCallId: "e" }, resumed.ctx)?.block, true);
 	}
 
+	// Valid active planning restore keeps settled decisions and open questions, but requires a fresh user reply.
+	{
+		const original = setup();
+		await startWorkflow(original.host, original.controller, original.ctx);
+		await original.controller.handlePlanRoundTool(
+			{
+				questions: [
+					{ id: "Q1", title: "Rows", question: "All rows?", recommendation: "Yes" },
+					{ id: "Q2", title: "Headers", question: "Include headers?", recommendation: "Yes" },
+				],
+			},
+			original.ctx,
+		);
+		original.controller.handleBeforeAgentStart({ messageType: "user" }, original.ctx);
+		await original.controller.handlePlanResolveTool(
+			{
+				updates: [
+					{ questionId: "Q1", status: "answered", decision: "Filtered rows" },
+					{ questionId: "Q2", status: "unanswered" },
+				],
+			},
+			original.ctx,
+		);
+		await original.controller.handlePlanRoundTool(
+			{
+				questions: [
+					{ id: "Q2", title: "Headers", question: "Include headers?", recommendation: "Yes" },
+				],
+			},
+			original.ctx,
+		);
+		const persisted = original.host.lastPersistedState()!;
+		const resumed = setup({
+			activeTools: ["read", "grep", "bash"],
+			entries: [{ type: "custom", customType: TRIO_STATE_ENTRY, data: persisted }],
+		});
+		await resumed.controller.handleSessionStart(resumed.ctx);
+		const state = resumed.controller.getState()!;
+		assert.equal(state.phase, "planning");
+		assert.deepEqual(state.planning?.decisions.map((d) => [d.id, d.decision]), [["Q1", "Filtered rows"]]);
+		assert.deepEqual(state.planning?.openQuestions.map((q) => q.id), ["Q2"]);
+		assert.equal(state.planning?.pendingReply, true);
+		assert.equal(state.planning?.replyReceived, false);
+		assert.deepEqual(state.original.tools, ["read", "bash"]);
+		assert.deepEqual(resumed.host.activeTools, [
+			"read",
+			PLANNING_TOOLS.round,
+			PLANNING_TOOLS.resolve,
+			TRANSITION_TOOLS.delegate,
+		]);
+		// The restored round cannot be answered until a genuine new user turn arrives.
+		await assert.rejects(
+			() => resumed.controller.handlePlanResolveTool({ updates: [{ questionId: "Q2", status: "answered", decision: "No headers" }] }, resumed.ctx),
+			/No new user reply/,
+		);
+		resumed.controller.handleBeforeAgentStart({ messageType: "user" }, resumed.ctx);
+		await resumed.controller.handlePlanResolveTool(
+			{ updates: [{ questionId: "Q2", status: "answered", decision: "No headers" }] },
+			resumed.ctx,
+		);
+		assert.deepEqual(resumed.controller.getState()?.planning?.decisions.map((d) => [d.id, d.decision]), [
+			["Q1", "Filtered rows"],
+			["Q2", "No headers"],
+		]);
+	}
+
+	// Malformed-only history leaves Trio idle, clears active status and removes stale controls.
+	{
+		const { host, controller, ctx } = setup({
+			activeTools: ["read", TRANSITION_TOOLS.delegate],
+			entries: [{ type: "custom", customType: TRIO_STATE_ENTRY, data: { broken: true } }],
+		});
+		await controller.handleSessionStart(ctx);
+		assert.equal(controller.getState(), undefined);
+		assert.equal(host.lastStatus(), undefined);
+		assert.deepEqual(host.activeTools, ["read"]);
+	}
+
 	// Legacy planning entry migrates as unapproved; malformed latest is ignored; old reviewing cannot execute.
 	{
 		const legacyPlanning: TrioWorkflowState = {
@@ -953,6 +1059,9 @@ test("T9: reviewer changes require approval, new scope returns to planning, cap 
 			TRANSITION_TOOLS.approve,
 		]);
 		assert.equal(host.activeTools.includes(TRANSITION_TOOLS.delegate), false);
+		assert.equal(controller.handleToolCall({ toolName: TRANSITION_TOOLS.delegate, toolCallId: "rev-del" }, ctx)?.block, true);
+		assert.equal(controller.handleToolCall({ toolName: "edit", toolCallId: "rev-edit" }, ctx)?.block, true);
+		assert.equal(controller.handleToolCall({ toolName: TRANSITION_TOOLS.revise, toolCallId: "rev-rev" }, ctx), undefined);
 		const approvalsBefore = host.ui.presentCalls.length;
 		const revised = await controller.handleRequestChangesTool(
 			{ issues: ["Missing CSV escaping"], requiredChanges: ["Escape quotes in CSV fields"], newScope: false },
@@ -1057,6 +1166,8 @@ test("T9: reviewer changes require approval, new scope returns to planning, cap 
 		assert.equal(controller.getState()?.phase, "finalizing");
 		assert.equal(host.activeModel?.model, "planner");
 		assert.deepEqual(host.activeTools, ["read"]);
+		assert.equal(controller.handleToolCall({ toolName: TRANSITION_TOOLS.approve, toolCallId: "fin-approve" }, ctx)?.block, true);
+		assert.equal(controller.handleToolCall({ toolName: "write", toolCallId: "fin-write" }, ctx)?.block, true);
 		assert.match(approved.content[0].text, /final response/i);
 		assert.doesNotMatch(approved.content[0].text, /Investigate first|trio_plan_round/);
 		const context = controller.handleContext([])!;
@@ -1111,6 +1222,23 @@ test("T10: model switch failures restore state without misleading status or leak
 		assert.equal(host.ui.presentCalls.length, 1, "must not retry approval automatically");
 		assert.equal(host.ui.pending.length, 0);
 		assert.match(host.lastNotification()?.message ?? "", /Could not start execution.*not executed/i);
+	}
+
+	// Reviewer switch fails midway on submit; stay in executing with no reviewer tools/status leak.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		await delegateAndApprove(host, controller, ctx);
+		host.failModelKeys.add("prov/reviewer");
+		await assert.rejects(
+			() => controller.handleSubmitTool({ summary: "Done", testsRun: ["check"], unresolvedIssues: [] }, ctx),
+			/No credentials available for prov\/reviewer/,
+		);
+		assert.equal(controller.getState()?.phase, "executing");
+		assert.equal(controller.getState()?.approvedHandoff?.snapshotId !== undefined, true);
+		assert.equal(host.activeModel?.model, "executor");
+		assert.deepEqual(host.activeTools, ["read", "bash", "edit", "write", TRANSITION_TOOLS.submit]);
+		assert.equal(host.lastStatus(), "trio:executor");
 	}
 
 	// Stop midway with restoration failure reports it clearly and still clears active status/tools.

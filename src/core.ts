@@ -137,6 +137,8 @@ export interface ToolPolicyInfo {
 	sourceInfo?: ToolSourceInfo;
 	exposure?: string;
 	reachesTools?: unknown;
+	/** True only for legacy name-only string inputs that carry no Pi provenance metadata. */
+	legacyNameOnly?: boolean;
 }
 
 export type AvailableTool = string | ToolPolicyInfo;
@@ -234,7 +236,7 @@ export function mergeTrioConfig(base: TrioConfig | undefined, value: unknown, so
 function normalizeAvailableTools(availableTools: AvailableTool[]): Map<string, ToolPolicyInfo> {
 	const map = new Map<string, ToolPolicyInfo>();
 	for (const entry of availableTools) {
-		const info: ToolPolicyInfo | undefined = typeof entry === "string" ? { name: entry } : entry;
+		const info: ToolPolicyInfo | undefined = typeof entry === "string" ? { name: entry, legacyNameOnly: true } : entry;
 		if (!info || typeof info.name !== "string" || info.name === "") continue;
 		if (info.exposure === "hidden") continue;
 		map.set(info.name, info);
@@ -244,6 +246,9 @@ function normalizeAvailableTools(availableTools: AvailableTool[]): Map<string, T
 
 function isTrustedInspectionTool(info: ToolPolicyInfo): boolean {
 	if (!(INSPECTION_TOOL_NAMES as readonly string[]).includes(info.name)) return false;
+	// Pi production callers pass ToolInfo metadata. Name-only string callers are a legacy pure-helper
+	// convenience and carry no override information; when metadata is present it must prove builtin origin.
+	if (info.legacyNameOnly) return true;
 	// Trusted inspection tools must be Pi's own builtin tools, not extension overrides or custom wrappers.
 	if (info.sourceInfo?.source !== "builtin" || info.sourceInfo.path !== `builtin:${info.name}`) return false;
 	if (info.exposure !== undefined && info.exposure !== "direct") return false;

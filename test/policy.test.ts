@@ -182,13 +182,16 @@ test("T1: hidden and control tools from a saved original list are filtered", () 
 	]);
 });
 
-test("T1: legacy string-only availability carries no provenance and fails closed for inspection tools", () => {
+test("T1: legacy string-only availability keeps builtin inspection names for the pure helper API", () => {
 	const available = ["read", "grep", "bash", ...ALL_CONTROL_TOOL_NAMES];
 	const original = ["read", "grep"];
 	assert.deepEqual(getToolsForPhase("planning", original, available), [
+		"read",
+		"grep",
 		PLANNING_TOOLS.round,
 		PLANNING_TOOLS.resolve,
 		TRANSITION_TOOLS.delegate,
 	]);
+	// Production metadata without provenance is still rejected (see previous test).
 	assert.deepEqual(getToolsForPhase("executing", original, available), ["read", "grep", TRANSITION_TOOLS.submit]);
 });
