@@ -9,7 +9,7 @@
     "pi-extension"
   ],
   "scripts": {
-    "test": "node --test test/core.test.ts"
+    "test": "node --test test/*.test.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
