@@ -127,6 +127,20 @@ interface PendingApproval {
 	abort: AbortController;
 }
 
+interface TransitionToken {
+	id: number;
+	epoch: number;
+	label: string;
+	cancelled?: string;
+}
+
+class TransitionInterruptedError extends Error {
+	constructor(reason: string) {
+		super(`Trio transition interrupted before completion: ${reason}`);
+		this.name = "TransitionInterruptedError";
+	}
+}
+
 function defaultNewId(prefix: string): string {
 	return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
@@ -174,6 +188,10 @@ function sameSessionIdentity(left: SessionIdentity, right: SessionIdentity): boo
 	return left.sessionId === right.sessionId && left.branchLeafId === right.branchLeafId;
 }
 
+function sameModelReference(left: ModelReference | undefined, right: ModelReference | undefined): boolean {
+	return !!left && !!right && left.provider === right.provider && left.model === right.model;
+}
+
 function sameDestination(left: PlanDestination, right: PlanDestination): boolean {
 	return (
 		left.provider === right.provider &&
@@ -215,6 +233,14 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 	let approvalSequence = 0;
 	let transitionLock = false;
 	let disposed = false;
+	let ownershipEpoch = 0;
+	let transitionSequence = 0;
+	let activeTransition: TransitionToken | undefined;
+	let mutationQueue: Promise<void> = Promise.resolve();
+	let expectedModelTarget: ModelReference | undefined;
+	let hardBlockTools = false;
+	let workflowStopping = false;
+	let activeStopPromise: Promise<void> | undefined;
 
 	function requireConfig(): TrioConfig {
 		const config = host.getConfig();
@@ -248,7 +274,77 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		return model;
 	}
 
-	async function selectRole(ctx: C, role: { provider: string; model: string; thinkingLevel?: ThinkingLevel }): Promise<void> {
+	function withHostLock<T>(operation: () => Promise<T> | T): Promise<T> {
+		const run = mutationQueue.then(operation, operation);
+		mutationQueue = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
+	}
+
+	function beginTransition(label: string): TransitionToken {
+		const token: TransitionToken = {
+			id: ++transitionSequence,
+			epoch: ownershipEpoch,
+			label,
+		};
+		activeTransition = token;
+		transitionLock = true;
+		return token;
+	}
+
+	function isTransitionCurrent(token: TransitionToken): boolean {
+		return !disposed && activeTransition === token && token.epoch === ownershipEpoch && token.cancelled === undefined;
+	}
+
+	function endTransition(token: TransitionToken): void {
+		if (activeTransition === token) {
+			activeTransition = undefined;
+			transitionLock = false;
+		}
+	}
+
+	function invalidateActiveTransition(reason: string): void {
+		ownershipEpoch += 1;
+		if (activeTransition) {
+			activeTransition.cancelled = reason;
+			activeTransition = undefined;
+		}
+		transitionLock = false;
+	}
+
+	function beginOwnershipChange(reason: string): void {
+		invalidateActiveTransition(reason);
+	}
+
+	async function hostSetModel(ctx: C, ref: ModelReference, token?: TransitionToken): Promise<boolean> {
+		if (token && !isTransitionCurrent(token)) {
+			throw new TransitionInterruptedError(token.cancelled ?? "stale transition");
+		}
+		const previousExpected = expectedModelTarget;
+		expectedModelTarget = { provider: ref.provider, model: ref.model };
+		try {
+			const selected = await host.setModel(ctx, ref);
+			if (token && !isTransitionCurrent(token)) {
+				throw new TransitionInterruptedError(token.cancelled ?? "transition invalidated");
+			}
+			return selected;
+		} finally {
+			if (sameModelReference(expectedModelTarget, { provider: ref.provider, model: ref.model })) {
+				expectedModelTarget = previousExpected;
+			}
+		}
+	}
+
+	async function selectRole(
+		ctx: C,
+		role: { provider: string; model: string; thinkingLevel?: ThinkingLevel },
+		token?: TransitionToken,
+	): Promise<void> {
+		if (token && !isTransitionCurrent(token)) {
+			throw new TransitionInterruptedError(token.cancelled ?? "stale transition");
+		}
 		const model = resolveRole(ctx, role);
 		const usage = host.getContextUsage(ctx);
 		if (usage && usage.tokens !== null && usage.tokens !== undefined && usage.tokens >= model.contextWindow * 0.95) {
@@ -258,8 +354,14 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		}
 		const current = host.getActiveModel(ctx);
 		if (!current || current.provider !== role.provider || current.model !== role.model) {
-			const selected = await host.setModel(ctx, { provider: role.provider, model: role.model });
+			if (token && !isTransitionCurrent(token)) {
+				throw new TransitionInterruptedError(token.cancelled ?? "stale transition");
+			}
+			const selected = await hostSetModel(ctx, { provider: role.provider, model: role.model }, token);
 			if (!selected) throw new Error(`No credentials available for ${role.provider}/${role.model}`);
+		}
+		if (token && !isTransitionCurrent(token)) {
+			throw new TransitionInterruptedError(token.cancelled ?? "transition invalidated");
 		}
 		if (role.thinkingLevel !== undefined) host.setThinkingLevel(role.thinkingLevel);
 	}
@@ -282,7 +384,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 				failures.push(`model ${model.provider}/${model.model}: model not found`);
 			} else {
 				try {
-					const selected = await host.setModel(ctx, model);
+					const selected = await hostSetModel(ctx, model);
 					if (!selected) failures.push(`model ${model.provider}/${model.model}: credentials unavailable`);
 				} catch (error) {
 					failures.push(`model ${model.provider}/${model.model}: ${errorText(error)}`);
@@ -353,7 +455,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 				failures.push(`model ${original.model.provider}/${original.model.model}: model not found`);
 			} else {
 				try {
-					const selected = await host.setModel(ctx, original.model);
+					const selected = await hostSetModel(ctx, original.model);
 					if (!selected) {
 						failures.push(`model ${original.model.provider}/${original.model.model}: credentials unavailable`);
 					}
@@ -383,34 +485,218 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		if (message) host.notify(ctx, message, messageType);
 	}
 
-	async function transitionToState(ctx: C, nextState: TrioWorkflowState, phase: Exclude<TrioPhase, "idle">): Promise<void> {
-		const previousState = state;
-		if (!previousState) throw new Error("Trio workflow state is unavailable");
-		const config = requireConfig();
-		const role = phaseRoleConfig(phase, config);
-		const previousModel = host.getActiveModel(ctx);
-		const previousThinking = host.getThinkingLevel();
-		const previousTools = host.getActiveTools();
+	function requestWorkflowStop(
+		ctx: C,
+		message: string | undefined,
+		outcome?: TrioOutcome,
+		messageType: "info" | "warning" | "error" = "info",
+		abortRun = true,
+	): Promise<void> {
+		if (activeStopPromise) return activeStopPromise;
+		if (!state?.active) return Promise.resolve();
 
-		try {
-			await selectRole(ctx, role);
-			state = { ...nextState, active: true, phase };
-			activateToolsForPhase(phase);
-			persistState();
-			updateStatus(ctx);
-		} catch (error) {
-			state = previousState;
-			const failures = await restoreModelThinkingTools(ctx, previousModel, previousThinking, previousTools);
+		beginOwnershipChange("workflow stop");
+		invalidatePendingApproval("workflow stopped");
+		hardBlockTools = true;
+		workflowStopping = true;
+		const stoppingState = state;
+		state = {
+			...stoppingState,
+			active: false,
+			phase: "idle",
+			approvedHandoff: undefined,
+			...(stoppingState.planning
+				? {
+						planning: {
+							...stoppingState.planning,
+							substate: stoppingState.planning.openQuestions.length > 0 ? "awaiting_answers" : "investigating",
+							pendingReply: false,
+							replyReceived: false,
+						},
+					}
+				: {}),
+			...(outcome ? { outcome } : {}),
+		};
+		if (abortRun) {
 			try {
-				updateStatus(ctx);
-			} catch (statusError) {
-				failures.push(`status: ${errorText(statusError)}`);
+				host.abortRun(ctx);
+			} catch {
+				// Aborting is best-effort; state authorization is already revoked.
 			}
-			if (failures.length > 0) {
-				host.notify(ctx, `Trio transition failed and some state could not be restored: ${failures.join("; ")}`, "error");
+		}
+
+		const restore = withHostLock(() => restoreOriginalState(ctx, message, outcome, messageType));
+		const tracked = restore.finally(() => {
+			workflowStopping = false;
+			hardBlockTools = false;
+			if (activeStopPromise === tracked) activeStopPromise = undefined;
+		});
+		activeStopPromise = tracked;
+		return tracked;
+	}
+
+	async function transitionToState(
+		ctx: C,
+		nextState: TrioWorkflowState,
+		phase: Exclude<TrioPhase, "idle">,
+		expectedEpoch?: number,
+		signal?: AbortSignal,
+	): Promise<void> {
+		let signalAborted = signal?.aborted === true;
+		const onAbort = () => {
+			signalAborted = true;
+			if (activeTransition) beginOwnershipChange("aborted");
+		};
+		if (signal && !signal.aborted) signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			return await withHostLock(async () => {
+				const previousState = state;
+				if (!previousState) throw new Error("Trio workflow state is unavailable");
+				if (disposed) throw new TransitionInterruptedError("Trio workflow is no longer active");
+				if (signalAborted) throw new TransitionInterruptedError("aborted");
+				if (expectedEpoch !== undefined && ownershipEpoch !== expectedEpoch) {
+					throw new TransitionInterruptedError("workflow ownership changed");
+				}
+				const token = beginTransition(`phase:${phase}`);
+				const previousModel = host.getActiveModel(ctx);
+				const previousThinking = host.getThinkingLevel();
+				const previousTools = host.getActiveTools();
+				let committedState: TrioWorkflowState | undefined;
+
+				try {
+					const config = requireConfig();
+					const role = phaseRoleConfig(phase, config);
+					await selectRole(ctx, role, token);
+					if (!isTransitionCurrent(token) || signalAborted) {
+						throw new TransitionInterruptedError(token.cancelled ?? "aborted");
+					}
+					if (state !== previousState) {
+						throw new TransitionInterruptedError("workflow state changed during transition");
+					}
+					committedState = { ...nextState, active: true, phase };
+					state = committedState;
+					activateToolsForPhase(phase);
+					if (!isTransitionCurrent(token) || signalAborted) {
+						throw new TransitionInterruptedError(token.cancelled ?? "aborted");
+					}
+					persistState();
+					updateStatus(ctx);
+				} catch (error) {
+					if (isTransitionCurrent(token)) {
+						state = previousState;
+						const failures = await restoreModelThinkingTools(ctx, previousModel, previousThinking, previousTools);
+						try {
+							updateStatus(ctx);
+						} catch (statusError) {
+							failures.push(`status: ${errorText(statusError)}`);
+						}
+						if (failures.length > 0) {
+							host.notify(ctx, `Trio transition failed and some state could not be restored: ${failures.join("; ")}`, "error");
+						}
+					} else if (committedState && state === committedState) {
+						// Ownership was invalidated after we started mutating; never clobber a stop/session replacement.
+						state = previousState;
+					}
+					throw error;
+				} finally {
+					endTransition(token);
+				}
+			});
+		} finally {
+			if (signal) signal.removeEventListener("abort", onAbort);
+		}
+	}
+
+	async function transitionFromTool(
+		ctx: C,
+		nextState: TrioWorkflowState,
+		phase: Exclude<TrioPhase, "idle">,
+		signal: AbortSignal | undefined,
+	): Promise<ToolResultContent | undefined> {
+		try {
+			await transitionToState(ctx, nextState, phase, undefined, signal);
+		} catch (error) {
+			if (signal?.aborted) {
+				await requestWorkflowStop(
+					ctx,
+					"Trio transition was aborted; the workflow was stopped without executing.",
+					{ status: "cancelled", reason: "aborted" },
+					"warning",
+				);
+				return textResult("Trio transition was aborted; the workflow was stopped without executing.", {
+					stale: true,
+					executed: false,
+					phase: "idle",
+				}, true);
 			}
 			throw error;
 		}
+		if (signal?.aborted) {
+			await requestWorkflowStop(
+				ctx,
+				"Trio transition was aborted; the workflow was stopped without executing.",
+				{ status: "cancelled", reason: "aborted" },
+				"warning",
+			);
+			return textResult("Trio transition was aborted; the workflow was stopped without executing.", {
+				stale: true,
+				executed: false,
+				phase: "idle",
+			}, true);
+		}
+		return undefined;
+	}
+
+	function expectedRoleModelForPhase(phase: TrioPhase, config: TrioConfig): ModelReference | undefined {
+		if (phase === "planning" || phase === "finalizing") {
+			return { provider: config.planner.provider, model: config.planner.model };
+		}
+		if (phase === "executing") {
+			return { provider: config.executor.provider, model: config.executor.model };
+		}
+		if (phase === "reviewing") {
+			return { provider: config.reviewer.provider, model: config.reviewer.model };
+		}
+		return undefined;
+	}
+
+	function checkActiveRoleModel(
+		ctx: C,
+		current: TrioWorkflowState,
+	): { ok: true } | { ok: false; reason: string } {
+		if (!current.active) return { ok: true };
+		const config = host.getConfig();
+		if (!config) return { ok: false, reason: "Trio configuration is unavailable" };
+		const expected = expectedRoleModelForPhase(current.phase, config);
+		if (!expected) return { ok: true };
+		const actual = host.getActiveModel(ctx);
+		if (!actual) return { ok: false, reason: `there is no active model for the Trio ${current.phase} role` };
+		if (actual.provider !== expected.provider || actual.model !== expected.model) {
+			return {
+				ok: false,
+				reason: `active model ${actual.provider}/${actual.model} does not match the Trio ${current.phase} role ${expected.provider}/${expected.model}`,
+			};
+		}
+		if (current.phase === "executing") {
+			const approved = validateApprovedHandoff(current, config);
+			if (!approved.ok) {
+				return { ok: false, reason: `the approved execution destination is invalid (${approved.reason})` };
+			}
+			if (
+				approved.handoff.destination.provider !== actual.provider ||
+				approved.handoff.destination.model !== actual.model
+			) {
+				return {
+					ok: false,
+					reason: `active model ${actual.provider}/${actual.model} does not match the approved executor destination ${approved.handoff.destination.provider}/${approved.handoff.destination.model}`,
+				};
+			}
+		}
+		return { ok: true };
+	}
+
+	function modelDriftStopMessage(reason: string): string {
+		return `Trio stopped: ${reason}. The plan approval was invalidated; fresh confirmation of the destination is required.`;
 	}
 
 	function invalidatePendingApproval(reason: string): boolean {
@@ -455,10 +741,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		status: TrioOutcome["status"],
 		reason: string,
 	): Promise<ToolResultContent> {
-		invalidatePendingApproval(reason);
-		transitionLock = false;
-		host.abortRun(ctx);
-		await restoreOriginalState(ctx, message, { status, reason }, "warning");
+		await requestWorkflowStop(ctx, message, { status, reason }, "warning");
 		return textResult(`Trio workflow stopped without executing: ${message}`, {
 			phase: "idle",
 			executed: false,
@@ -477,9 +760,6 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 			findings,
 			requiredChanges: changes,
 		};
-		invalidatePendingApproval("review cap reached");
-		transitionLock = false;
-		host.abortRun(ctx);
 		const message = [
 			`Trio review round cap (${config.maxReviewRounds}) reached. Outcome: NOT APPROVED — unresolved findings remain.`,
 			`Review round: ${current.reviewRound}`,
@@ -487,7 +767,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 			...findings.map((finding) => `- ${finding}`),
 			...(changes.length > 0 ? ["Required changes not completed:", ...changes.map((change) => `- ${change}`)] : []),
 		].join("\n");
-		await restoreOriginalState(ctx, message, outcome, "warning");
+		await requestWorkflowStop(ctx, message, outcome, "warning");
 		return textResult(message, {
 			phase: "idle",
 			executed: false,
@@ -537,107 +817,130 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 	}
 
 	async function startWorkflow(task: string, ctx: C): Promise<boolean> {
-		if (state?.active) {
-			host.notify(ctx, `Trio is already active in the ${state.phase} phase. Use /trio stop first.`, "warning");
-			return false;
-		}
-		const trimmedTask = nonBlankParam(task, "task");
-		const config = requireConfig();
-		resolveRole(ctx, config.planner);
-		resolveRole(ctx, config.executor);
-		resolveRole(ctx, config.reviewer);
-
-		// Capture the user's original authorization before registering or activating any Trio controls.
-		const activeBefore = host.getActiveTools();
-		const availableBefore = host.getAllTools();
-		const availableNames = new Set(
-			availableBefore
-				.filter((tool) => tool.exposure !== "hidden")
-				.map((tool) => tool.name),
-		);
-		const originalTools = [...new Set(activeBefore)].filter(
-			(name) => !isTrioControlTool(name) && availableNames.has(name),
-		);
-		const activeModel = host.getActiveModel(ctx);
-		const original: OriginalSessionState = {
-			...(activeModel ? { model: activeModel } : {}),
-			thinkingLevel: host.getThinkingLevel(),
-			tools: originalTools,
-		};
-		const previousModel = activeModel;
-		const previousThinking = original.thinkingLevel;
-		const previousTools = [...activeBefore];
-
-		host.ensureToolsRegistered();
-		announcedPhaseKey = undefined;
-		disposed = false;
-		pendingApproval = undefined;
-		transitionLock = false;
-		const workflowId = newId("workflow");
-		state = {
-			version: TRIO_STATE_VERSION,
-			active: true,
-			phase: "planning",
-			task: trimmedTask,
-			reviewRound: 0,
-			original,
-			workflowId,
-			planning: createPlanningState(),
-		};
-
-		let persistedActive = false;
-		try {
-			await selectRole(ctx, config.planner);
-			activateToolsForPhase("planning");
-			persistState();
-			persistedActive = true;
-			updateStatus(ctx);
-			host.sendWorkflowStart(trimmedTask);
-			return true;
-		} catch (error) {
-			if (persistedActive && state) {
-				state = {
-					...state,
-					active: false,
-					phase: "idle",
-					approvedHandoff: undefined,
-					outcome: { status: "cancelled", reason: "start_failed" },
-				};
-				try {
-					persistState();
-				} catch {
-					// Restoration below still clears in-memory authorization.
-				}
+		if (activeStopPromise) await activeStopPromise;
+		return withHostLock(async () => {
+			if (workflowStopping || state?.active) {
+				host.notify(ctx, `Trio is already active${state?.phase ? ` in the ${state.phase} phase` : ""}. Use /trio stop first.`, "warning");
+				return false;
 			}
-			state = undefined;
+			const trimmedTask = nonBlankParam(task, "task");
+			const config = requireConfig();
+			resolveRole(ctx, config.planner);
+			resolveRole(ctx, config.executor);
+			resolveRole(ctx, config.reviewer);
+
+			// Capture the user's original authorization before registering or activating any Trio controls.
+			const activeBefore = host.getActiveTools();
+			const availableBefore = host.getAllTools();
+			const availableNames = new Set(
+				availableBefore
+					.filter((tool) => tool.exposure !== "hidden")
+					.map((tool) => tool.name),
+			);
+			const originalTools = [...new Set(activeBefore)].filter(
+				(name) => !isTrioControlTool(name) && availableNames.has(name),
+			);
+			const activeModel = host.getActiveModel(ctx);
+			const original: OriginalSessionState = {
+				...(activeModel ? { model: activeModel } : {}),
+				thinkingLevel: host.getThinkingLevel(),
+				tools: originalTools,
+			};
+			const previousModel = activeModel;
+			const previousThinking = original.thinkingLevel;
+			const previousTools = [...activeBefore];
+
+			host.ensureToolsRegistered();
 			announcedPhaseKey = undefined;
+			disposed = false;
 			pendingApproval = undefined;
 			approvalSequence += 1;
-			const failures = await restoreModelThinkingTools(ctx, previousModel, previousThinking, previousTools);
+			hardBlockTools = false;
+			workflowStopping = false;
+			beginOwnershipChange("new workflow");
+			const token = beginTransition("start-workflow");
+			const workflowId = newId("workflow");
+			state = {
+				version: TRIO_STATE_VERSION,
+				active: true,
+				phase: "planning",
+				task: trimmedTask,
+				reviewRound: 0,
+				original,
+				workflowId,
+				planning: createPlanningState(),
+			};
+
+			let persistedActive = false;
 			try {
-				host.setStatus(ctx, undefined);
-			} catch (statusError) {
-				failures.push(`status: ${errorText(statusError)}`);
+				await selectRole(ctx, config.planner, token);
+				if (!isTransitionCurrent(token)) {
+					throw new TransitionInterruptedError(token.cancelled ?? "start interrupted");
+				}
+				activateToolsForPhase("planning");
+				if (!isTransitionCurrent(token)) {
+					throw new TransitionInterruptedError(token.cancelled ?? "start interrupted");
+				}
+				persistState();
+				persistedActive = true;
+				updateStatus(ctx);
+				host.sendWorkflowStart(trimmedTask);
+				return true;
+			} catch (error) {
+				if (!isTransitionCurrent(token)) {
+					// Stop/session replacement owns restoration; never clobber its state or model.
+					throw error instanceof TransitionInterruptedError
+						? error
+						: new TransitionInterruptedError(errorText(error));
+				}
+				if (persistedActive && state) {
+					state = {
+						...state,
+						active: false,
+						phase: "idle",
+						approvedHandoff: undefined,
+						outcome: { status: "cancelled", reason: "start_failed" },
+					};
+					try {
+						persistState();
+					} catch {
+						// Restoration below still clears in-memory authorization.
+					}
+				}
+				state = undefined;
+				announcedPhaseKey = undefined;
+				pendingApproval = undefined;
+				const failures = await restoreModelThinkingTools(ctx, previousModel, previousThinking, previousTools);
+				try {
+					host.setStatus(ctx, undefined);
+				} catch (statusError) {
+					failures.push(`status: ${errorText(statusError)}`);
+				}
+				if (failures.length > 0) {
+					host.notify(ctx, `Trio setup failed and some previous state could not be restored: ${failures.join("; ")}`, "error");
+				}
+				throw error;
+			} finally {
+				endTransition(token);
 			}
-			if (failures.length > 0) {
-				host.notify(ctx, `Trio setup failed and some previous state could not be restored: ${failures.join("; ")}`, "error");
-			}
-			throw error;
-		}
+		});
 	}
 
 	async function stopWorkflow(ctx: C): Promise<void> {
+		if (workflowStopping || activeStopPromise) {
+			await activeStopPromise;
+			return;
+		}
 		if (!state?.active) {
 			host.notify(ctx, "Trio is already idle.", "info");
 			return;
 		}
-		invalidatePendingApproval("stop requested");
-		transitionLock = false;
-		host.abortRun(ctx);
-		await restoreOriginalState(ctx, "Trio stopped; previous model and tools restored.", {
-			status: "cancelled",
-			reason: "stopped",
-		});
+		await requestWorkflowStop(
+			ctx,
+			"Trio stopped; previous model and tools restored.",
+			{ status: "cancelled", reason: "stopped" },
+			"info",
+		);
 	}
 
 	async function handlePlanRoundTool(params: unknown, ctx: C): Promise<ToolResultContent> {
@@ -899,10 +1202,9 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 			return staleApprovalResult("The executor destination changed; fresh approval is required and no execution started.");
 		}
 
-		// Consume the approval token before any execution-affecting action; late callbacks become stale.
+		// Consume the dialog token; execution is still protected by a separate transition ownership token.
 		pendingApproval = undefined;
 		approvalSequence += 1;
-		transitionLock = true;
 		const currentState = state!;
 		const nextPlanning = currentState.planning ? { ...currentState.planning } : createPlanningState();
 		delete nextPlanning.revisionFeedback;
@@ -913,9 +1215,41 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 			approvedHandoff: cloneJson(snapshot),
 			planning: { ...nextPlanning, substate: "investigating", pendingReply: false, replyReceived: false },
 		};
+		const transitionEpoch = ownershipEpoch;
+		let abortStopPromise: Promise<void> | undefined;
+		const onTransitionAbort = () => {
+			if (abortStopPromise) return;
+			abortStopPromise = requestWorkflowStop(
+				ctx,
+				"Plan approval was aborted; the workflow was stopped without executing.",
+				{ status: "cancelled", reason: "aborted" },
+				"warning",
+			);
+		};
+		if (signal) {
+			if (signal.aborted) onTransitionAbort();
+			else signal.addEventListener("abort", onTransitionAbort, { once: true });
+		}
 		try {
-			await transitionToState(ctx, nextState, "executing");
-			transitionLock = false;
+			await transitionToState(ctx, nextState, "executing", transitionEpoch);
+			if (signal?.aborted || abortStopPromise) {
+				if (!abortStopPromise) onTransitionAbort();
+				await abortStopPromise;
+				return textResult("Plan approval was aborted before execution started; the workflow was stopped.", {
+					stale: true,
+					executed: false,
+					phase: "idle",
+				}, true);
+			}
+			if (
+				ownershipEpoch !== transitionEpoch ||
+				!state?.active ||
+				state.phase !== "executing" ||
+				state.workflowId !== snapshot.workflowId ||
+				state.approvedHandoff?.snapshotId !== snapshot.snapshotId
+			) {
+				return staleApprovalResult("The workflow changed before execution could start; no execution started.");
+			}
 			return textResult(formatExecutorHandoff(snapshot), {
 				phase: "executing",
 				workflowId: snapshot.workflowId,
@@ -925,8 +1259,19 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 				executed: true,
 			});
 		} catch (error) {
-			transitionLock = false;
-			if (state?.active && state.phase === "planning" && state.planning) {
+			if (signal?.aborted || abortStopPromise) {
+				if (!abortStopPromise) onTransitionAbort();
+				await abortStopPromise;
+				return textResult("Plan approval was aborted before execution started; the workflow was stopped.", {
+					stale: true,
+					executed: false,
+					phase: "idle",
+				}, true);
+			}
+			if (error instanceof TransitionInterruptedError) {
+				return staleApprovalResult("The plan approval transition was interrupted before execution started.");
+			}
+			if (state?.active && state.workflowId === snapshot.workflowId && state.phase === "planning" && state.planning) {
 				const planningState = state.planning;
 				state = {
 					...state,
@@ -952,10 +1297,12 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 				"error",
 			);
 			throw error;
+		} finally {
+			if (signal) signal.removeEventListener("abort", onTransitionAbort);
 		}
 	}
 
-	async function handleSubmitTool(params: unknown, ctx: C): Promise<ToolResultContent> {
+	async function handleSubmitTool(params: unknown, ctx: C, signal?: AbortSignal): Promise<ToolResultContent> {
 		const current = requirePhase("executing");
 		const config = requireConfig();
 		const approved = validateApprovedHandoff(current, config);
@@ -968,7 +1315,8 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 				? []
 				: stringListParam(input.unresolvedIssues, "unresolvedIssues", { allowEmpty: true });
 		const nextState: TrioWorkflowState = { ...current };
-		await transitionToState(ctx, nextState, "reviewing");
+		const aborted = await transitionFromTool(ctx, nextState, "reviewing", signal);
+		if (aborted) return aborted;
 		return textResult(
 			`Executor submitted work for review.\n\nSummary:\n${summary}\n\nValidation:\n${
 				testsRun.length ? testsRun.map((test) => `- ${test}`).join("\n") : "- None reported"
@@ -981,7 +1329,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		);
 	}
 
-	async function handleRequestChangesTool(params: unknown, ctx: C): Promise<ToolResultContent> {
+	async function handleRequestChangesTool(params: unknown, ctx: C, signal?: AbortSignal): Promise<ToolResultContent> {
 		const current = requirePhase("reviewing");
 		const config = requireConfig();
 		const approved = validateApprovedHandoff(current, config);
@@ -1014,7 +1362,8 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 					revisionFeedback: feedback,
 				},
 			};
-			await transitionToState(ctx, nextState, "planning");
+			const aborted = await transitionFromTool(ctx, nextState, "planning", signal);
+			if (aborted) return aborted;
 			host.notify(ctx, "Review requested new scope; Trio returned to planning for fresh approval.", "info");
 			return textResult(
 				`Review requested changes that require new scope. Execution did not resume; Trio returned to planning for fresh user approval. Revisit the plan and questions, then call ${TRANSITION_TOOLS.delegate} for a fresh approval dialog.\n\n${feedback}`,
@@ -1029,7 +1378,8 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		}
 
 		const nextState: TrioWorkflowState = { ...current, reviewRound: current.reviewRound + 1 };
-		await transitionToState(ctx, nextState, "executing");
+		const aborted = await transitionFromTool(ctx, nextState, "executing", signal);
+		if (aborted) return aborted;
 		return textResult(
 			`Review requested another implementation pass within the previously approved scope. The approved plan snapshot remains in force; address every required change, re-run validation, then call ${TRANSITION_TOOLS.submit}.\n\nIssues:\n${issues
 				.map((issue) => `- ${issue}`)
@@ -1043,7 +1393,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		);
 	}
 
-	async function handleApproveTool(params: unknown, ctx: C): Promise<ToolResultContent> {
+	async function handleApproveTool(params: unknown, ctx: C, signal?: AbortSignal): Promise<ToolResultContent> {
 		const current = requirePhase("reviewing");
 		const config = requireConfig();
 		const approved = validateApprovedHandoff(current, config);
@@ -1055,7 +1405,8 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 				? []
 				: stringListParam(input.remainingConcerns, "remainingConcerns", { allowEmpty: true });
 		const nextState: TrioWorkflowState = { ...current };
-		await transitionToState(ctx, nextState, "finalizing");
+		const aborted = await transitionFromTool(ctx, nextState, "finalizing", signal);
+		if (aborted) return aborted;
 		return textResult(
 			`Review approved. Now provide the final response to the user.\n\nReview conclusion:\n${summary}${
 				remainingConcerns.length ? `\n\nRemaining concerns:\n${remainingConcerns.map((concern) => `- ${concern}`).join("\n")}` : ""
@@ -1071,6 +1422,24 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 	function handleToolCall(event: ToolCallEventLike, ctx: C): ToolCallBlock | undefined {
 		if (!event || typeof event.toolName !== "string") return undefined;
 		const name = event.toolName;
+		if (hardBlockTools) {
+			return { block: true, reason: "Trio is stopping and restoring the previous state; tool calls are blocked until restoration finishes." };
+		}
+		if (state?.active) {
+			const modelCheck = checkActiveRoleModel(ctx, state);
+			if (!modelCheck.ok) {
+				void requestWorkflowStop(
+					ctx,
+					modelDriftStopMessage(modelCheck.reason),
+					{ status: "cancelled", reason: "model_drift" },
+					"warning",
+				);
+				return {
+					block: true,
+					reason: `Tool ${name} blocked: ${modelCheck.reason}. Trio stopped and requires fresh plan confirmation.`,
+				};
+			}
+		}
 		if (isTrioControlTool(name)) {
 			if (event.parentToolCallId) {
 				return { block: true, reason: `${name} cannot be invoked through another tool.` };
@@ -1105,10 +1474,20 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		return undefined;
 	}
 
-	function handleContext(messages: ContextMessageLike[]): { messages: ContextMessageLike[] } | undefined {
-		if (!state?.active) return undefined;
+	function handleContext(messages: ContextMessageLike[], ctx?: C): { messages: ContextMessageLike[] } | undefined {
+		if (!state?.active || hardBlockTools || workflowStopping) return undefined;
 		const config = host.getConfig();
 		if (!config) return undefined;
+		const modelCheck = checkActiveRoleModel(ctx as C, state);
+		if (!modelCheck.ok) {
+			void requestWorkflowStop(
+				ctx as C,
+				modelDriftStopMessage(modelCheck.reason),
+				{ status: "cancelled", reason: "model_drift" },
+				"warning",
+			);
+			return undefined;
+		}
 		reassertActiveTools();
 		let output = messages;
 		const phaseKey = `${state.workflowId ?? "legacy"}:${state.phase}:${state.reviewRound}`;
@@ -1146,8 +1525,18 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		return output === messages ? undefined : { messages: output };
 	}
 
-	function handleBeforeAgentStart(event: { messageType?: string; prompt?: string }, ctx: C): void {
-		if (!state?.active) return;
+	async function handleBeforeAgentStart(event: { messageType?: string; prompt?: string }, ctx: C): Promise<void> {
+		if (!state?.active || hardBlockTools || workflowStopping) return;
+		const modelCheck = checkActiveRoleModel(ctx, state);
+		if (!modelCheck.ok) {
+			await requestWorkflowStop(
+				ctx,
+				modelDriftStopMessage(modelCheck.reason),
+				{ status: "cancelled", reason: "model_drift" },
+				"warning",
+			);
+			return;
+		}
 		reassertActiveTools();
 		if (
 			state.phase === "planning" &&
@@ -1168,108 +1557,179 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 
 	async function handleAgentEnd(ctx: C): Promise<void> {
 		if (state?.active && state.phase === "finalizing") {
-			await restoreOriginalState(ctx, undefined, { status: "completed" });
+			await requestWorkflowStop(ctx, undefined, { status: "completed" }, "info", false);
 		}
 	}
 
-	function handleModelChange(ctx: C): void {
-		if (!pendingApproval) return;
-		invalidatePendingApproval("model changed");
-		if (state?.active && state.phase === "planning") {
-			resetProposalAfterInvalidation(ctx, "the model changed while approval was pending");
+	async function handleModelChange(ctx: C): Promise<void> {
+		const actual = host.getActiveModel(ctx);
+		if (actual && expectedModelTarget && sameModelReference(actual, expectedModelTarget)) return;
+		if (!state?.active) return;
+		if (pendingApproval) {
+			invalidatePendingApproval("model changed");
+			if (state.phase === "planning") {
+				resetProposalAfterInvalidation(ctx, "the model changed while approval was pending");
+				return;
+			}
 		}
+		const modelCheck = checkActiveRoleModel(ctx, state);
+		if (modelCheck.ok) return;
+		await requestWorkflowStop(
+			ctx,
+			modelDriftStopMessage(modelCheck.reason),
+			{ status: "cancelled", reason: "model_drift" },
+			"warning",
+		);
+	}
+
+	function handleSessionChange(reason: string): void {
+		beginOwnershipChange(reason);
+		invalidatePendingApproval(reason);
 	}
 
 	function handleSessionShutdown(): void {
 		disposed = true;
+		beginOwnershipChange("session shutdown");
 		invalidatePendingApproval("session shutdown");
+		hardBlockTools = true;
+		workflowStopping = true;
 	}
 
-	async function activateRestoredPlanning(ctx: C): Promise<void> {
+	async function activateRestoredPlanning(ctx: C, token: TransitionToken): Promise<void> {
 		if (!state?.active) return;
 		const config = requireConfig();
 		const previousModel = host.getActiveModel(ctx);
 		const previousThinking = host.getThinkingLevel();
 		const previousTools = host.getActiveTools();
 		try {
-			await selectRole(ctx, config.planner);
+			await selectRole(ctx, config.planner, token);
+			if (!isTransitionCurrent(token)) {
+				throw new TransitionInterruptedError(token.cancelled ?? "restore interrupted");
+			}
 			activateToolsForPhase("planning");
+			if (!isTransitionCurrent(token)) {
+				throw new TransitionInterruptedError(token.cancelled ?? "restore interrupted");
+			}
 			persistState();
 			updateStatus(ctx);
 		} catch (error) {
-			const failures = await restoreModelThinkingTools(ctx, previousModel, previousThinking, previousTools);
-			try {
-				updateStatus(ctx);
-			} catch (statusError) {
-				failures.push(`status: ${errorText(statusError)}`);
-			}
-			if (failures.length > 0) {
-				host.notify(ctx, `Trio restore failed and some state could not be restored: ${failures.join("; ")}`, "error");
+			if (isTransitionCurrent(token)) {
+				const failures = await restoreModelThinkingTools(ctx, previousModel, previousThinking, previousTools);
+				try {
+					updateStatus(ctx);
+				} catch (statusError) {
+					failures.push(`status: ${errorText(statusError)}`);
+				}
+				if (failures.length > 0) {
+					host.notify(ctx, `Trio restore failed and some state could not be restored: ${failures.join("; ")}`, "error");
+				}
 			}
 			throw error;
 		}
 	}
 
 	async function restoreFromBranch(ctx: C, reason: string): Promise<void> {
-		disposed = false;
-		announcedPhaseKey = undefined;
+		beginOwnershipChange(reason);
 		invalidatePendingApproval(reason);
-		transitionLock = false;
-		const activeBeforeRegistration = host.getActiveTools();
-		const saved = readLatestWorkflowState(host.readBranchEntries(ctx));
-		if (!saved) {
-			if (state?.active) {
-				const availableNames = new Set(
-					host
-						.getAllTools()
-						.filter((tool) => tool.exposure !== "hidden")
-						.map((tool) => tool.name),
-				);
-				const currentAllowed = new Set(
-					activeBeforeRegistration.filter((name) => !isTrioControlTool(name) && availableNames.has(name)),
-				);
-				state = {
-					...state,
-					original: {
-						...state.original,
-						tools: state.original.tools.filter((name) => currentAllowed.has(name)),
-					},
-				};
-				await restoreOriginalState(ctx, "Trio branch/session changed; the workflow is now idle.");
-			} else {
-				state = undefined;
+		if (activeStopPromise) {
+			try {
+				await activeStopPromise;
+			} catch {
+				// A failed restoration is reported by the stop itself; continue reloading the branch.
+			}
+		}
+		disposed = false;
+		workflowStopping = false;
+		hardBlockTools = false;
+		announcedPhaseKey = undefined;
+		await withHostLock(async () => {
+			const activeBeforeRegistration = host.getActiveTools();
+			const saved = readLatestWorkflowState(host.readBranchEntries(ctx));
+			if (!saved) {
+				if (state?.active) {
+					const availableNames = new Set(
+						host
+							.getAllTools()
+							.filter((tool) => tool.exposure !== "hidden")
+							.map((tool) => tool.name),
+					);
+					const currentAllowed = new Set(
+						activeBeforeRegistration.filter((name) => !isTrioControlTool(name) && availableNames.has(name)),
+					);
+					state = {
+						...state,
+						original: {
+							...state.original,
+							tools: state.original.tools.filter((name) => currentAllowed.has(name)),
+						},
+					};
+					beginOwnershipChange(reason);
+					invalidatePendingApproval(reason);
+					hardBlockTools = true;
+					workflowStopping = true;
+					state = { ...state, active: false, phase: "idle", approvedHandoff: undefined };
+					try {
+						await restoreOriginalState(ctx, "Trio branch/session changed; the workflow is now idle.");
+					} finally {
+						hardBlockTools = false;
+						workflowStopping = false;
+					}
+				} else {
+					state = undefined;
+					const currentTools = host.getActiveTools();
+					const filtered = currentTools.filter((name) => !isTrioControlTool(name));
+					if (filtered.length !== currentTools.length) host.setActiveTools(filtered);
+					host.setStatus(ctx, undefined);
+				}
+				return;
+			}
+			host.ensureToolsRegistered();
+			const prepared = prepareRestoredWorkflowState(saved, {
+				currentActiveTools: activeBeforeRegistration,
+				availableTools: host.getAllTools() as AvailableTool[],
+				newWorkflowId: newId("workflow"),
+			});
+			state = prepared.state;
+			if (!state?.active) {
 				const currentTools = host.getActiveTools();
 				const filtered = currentTools.filter((name) => !isTrioControlTool(name));
 				if (filtered.length !== currentTools.length) host.setActiveTools(filtered);
 				host.setStatus(ctx, undefined);
+				return;
 			}
-			return;
-		}
-		host.ensureToolsRegistered();
-		const prepared = prepareRestoredWorkflowState(saved, {
-			currentActiveTools: activeBeforeRegistration,
-			availableTools: host.getAllTools() as AvailableTool[],
-			newWorkflowId: newId("workflow"),
+			const token = beginTransition("restore-planning");
+			try {
+				await activateRestoredPlanning(ctx, token);
+				if (!isTransitionCurrent(token)) {
+					throw new TransitionInterruptedError(token.cancelled ?? "restore interrupted");
+				}
+				if (prepared.notice) host.notify(ctx, prepared.notice, "warning");
+			} catch (error) {
+				const stillCurrent = isTransitionCurrent(token);
+				endTransition(token);
+				if (!stillCurrent || error instanceof TransitionInterruptedError) {
+					return;
+				}
+				host.notify(
+					ctx,
+					`Could not restore Trio workflow: ${errorText(error)}. The workflow was stopped and previous state restored where possible.`,
+					"error",
+				);
+				beginOwnershipChange("restore failed");
+				invalidatePendingApproval("restore failed");
+				hardBlockTools = true;
+				workflowStopping = true;
+				state = { ...state, active: false, phase: "idle", approvedHandoff: undefined };
+				try {
+					await restoreOriginalState(ctx, undefined, { status: "cancelled", reason: "restore_failed" });
+				} finally {
+					hardBlockTools = false;
+					workflowStopping = false;
+				}
+				return;
+			}
+			endTransition(token);
 		});
-		state = prepared.state;
-		if (!state?.active) {
-			const currentTools = host.getActiveTools();
-			const filtered = currentTools.filter((name) => !isTrioControlTool(name));
-			if (filtered.length !== currentTools.length) host.setActiveTools(filtered);
-			host.setStatus(ctx, undefined);
-			return;
-		}
-		try {
-			await activateRestoredPlanning(ctx);
-			if (prepared.notice) host.notify(ctx, prepared.notice, "warning");
-		} catch (error) {
-			host.notify(
-				ctx,
-				`Could not restore Trio workflow: ${errorText(error)}. The workflow was stopped and previous state restored where possible.`,
-				"error",
-			);
-			await restoreOriginalState(ctx, undefined, { status: "cancelled", reason: "restore_failed" });
-		}
 	}
 
 	async function handleSessionStart(ctx: C): Promise<void> {
@@ -1295,6 +1755,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		handleCompaction,
 		handleAgentEnd,
 		handleModelChange,
+		handleSessionChange,
 		handleSessionShutdown,
 		handleSessionStart,
 		handleSessionTree,

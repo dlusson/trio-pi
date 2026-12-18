@@ -7,7 +7,20 @@ import type {
 	ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { Container, fuzzyFilter, getKeybindings, Input, Key, matchesKey, Spacer, Text, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import {
+	Container,
+	fuzzyFilter,
+	getKeybindings,
+	Input,
+	Key,
+	matchesKey,
+	replaceControlCharacters,
+	Spacer,
+	stripTerminalSequences,
+	Text,
+	truncateToWidth,
+	wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
 	PLANNING_TOOLS,
@@ -52,25 +65,6 @@ function loadConfig(ctx: ExtensionContext): { config: TrioConfig | undefined; pa
 	}
 
 	return { config, paths };
-}
-
-function getToolCallCount(ctx: ExtensionContext, toolCallId: string): number | undefined {
-	const branch = ctx.sessionManager.getBranch();
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index];
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		const calls = entry.message.content.filter((content) => content.type === "toolCall");
-		if (calls.some((call) => call.id === toolCallId)) return calls.length;
-	}
-	return undefined;
-}
-
-function phaseLabel(phase: TrioPhase): string {
-	if (phase === "planning") return "planner";
-	if (phase === "executing") return "executor";
-	if (phase === "reviewing") return "review";
-	if (phase === "finalizing") return "finalizing";
-	return "idle";
 }
 
 function modelKey(model: Model<any>): string {
@@ -289,12 +283,20 @@ export default function trioExtension(pi: ExtensionAPI) {
 		return { kind: "invalid", message: `Unexpected choice: ${choice}` };
 	}
 
+	function sanitizeUntrustedPlanText(text: string): string {
+		return text
+			.split(/\r\n|\r|\n/)
+			.map((line) => replaceControlCharacters(stripTerminalSequences(line)))
+			.join("\n");
+	}
+
 	async function presentPlanApproval(
 		ctx: ExtensionToolContext | ExtensionContext,
 		displayText: string,
 		signal: AbortSignal,
 	): Promise<PlanApprovalResponse> {
 		if (!ctx.hasUI) return { kind: "no_ui" };
+		const safeDisplayText = sanitizeUntrustedPlanText(displayText);
 		if (ctx.mode === "tui") {
 			try {
 				const result = await ctx.ui.custom<PlanApprovalResponse | null>((tui, theme, keybindings, done) => {
@@ -308,7 +310,7 @@ export default function trioExtension(pi: ExtensionAPI) {
 					let wrappedWidth = 0;
 					let scroll = 0;
 					const terminalRows = (tui as { terminal?: { rows?: number } }).terminal?.rows ?? 24;
-					const maxPlanLines = Math.max(3, Math.min(16, terminalRows - 8));
+					const maxPlanLines = Math.max(1, Math.min(16, terminalRows - 8));
 					let finished = false;
 					const finish = (response: PlanApprovalResponse | null) => {
 						if (finished) return;
@@ -323,32 +325,37 @@ export default function trioExtension(pi: ExtensionAPI) {
 					const ensureWrapped = (width: number) => {
 						if (width === wrappedWidth) return;
 						wrappedWidth = width;
-						wrappedLines = wrapTextWithAnsi(displayText, Math.max(20, width)).split("\n");
+						const wrapWidth = Math.max(1, width);
+						wrappedLines = wrapTextWithAnsi(safeDisplayText, wrapWidth).map((line) => truncateToWidth(line, wrapWidth));
 					};
 					return {
 						render(width: number): string[] {
-							ensureWrapped(width);
+							const safeWidth = Math.max(1, width);
+							ensureWrapped(safeWidth);
+							const fit = (line: string) => truncateToWidth(line, safeWidth);
 							const maxScroll = Math.max(0, wrappedLines.length - maxPlanLines);
 							if (scroll > maxScroll) scroll = maxScroll;
 							const lines: string[] = [];
-							lines.push(theme.fg("accent", theme.bold("Trio plan approval")));
+							lines.push(fit(theme.fg("accent", theme.bold("Trio plan approval"))));
 							if (wrappedLines.length > maxPlanLines) {
 								lines.push(
-									theme.fg(
-										"dim",
-										`Plan lines ${scroll + 1}-${Math.min(wrappedLines.length, scroll + maxPlanLines)} of ${wrappedLines.length} — PgUp/PgDn to scroll`,
+									fit(
+										theme.fg(
+											"dim",
+											`Plan lines ${scroll + 1}-${Math.min(wrappedLines.length, scroll + maxPlanLines)} of ${wrappedLines.length} — PgUp/PgDn to scroll`,
+										),
 									),
 								);
 							}
-							lines.push(...wrappedLines.slice(scroll, scroll + maxPlanLines));
+							for (const line of wrappedLines.slice(scroll, scroll + maxPlanLines)) lines.push(fit(line));
 							lines.push("");
-							lines.push(theme.fg("dim", "Choose an action (Cancel is the safe default):"));
+							lines.push(fit(theme.fg("dim", "Choose an action (Cancel is the safe default):")));
 							for (let index = 0; index < options.length; index++) {
 								const prefix = index === selected ? "→ " : "  ";
 								const label = index === selected ? theme.fg("accent", options[index].label) : options[index].label;
-								lines.push(`${prefix}${label}`);
+								lines.push(fit(`${prefix}${label}`));
 							}
-							lines.push(theme.fg("dim", "↑↓ select · Enter confirm · Esc cancel · PgUp/PgDn scroll plan"));
+							lines.push(fit(theme.fg("dim", "↑↓ select · Enter confirm · Esc cancel · PgUp/PgDn scroll plan")));
 							return lines;
 						},
 						invalidate() {
@@ -392,7 +399,7 @@ export default function trioExtension(pi: ExtensionAPI) {
 		}
 
 		try {
-			const choice = await ctx.ui.select(displayText, [...RPC_APPROVAL_OPTIONS], {
+			const choice = await ctx.ui.select(safeDisplayText, [...RPC_APPROVAL_OPTIONS], {
 				blockedKind: "permission",
 				signal,
 			});
@@ -590,8 +597,8 @@ export default function trioExtension(pi: ExtensionAPI) {
 			}),
 			defaultActive: false,
 			executionMode: "sequential",
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				return toPiToolResult(await controller.handleSubmitTool(params, ctx));
+			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+				return toPiToolResult(await controller.handleSubmitTool(params, ctx, signal));
 			},
 		});
 
@@ -615,8 +622,8 @@ export default function trioExtension(pi: ExtensionAPI) {
 			}),
 			defaultActive: false,
 			executionMode: "sequential",
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				return toPiToolResult(await controller.handleRequestChangesTool(params, ctx));
+			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+				return toPiToolResult(await controller.handleRequestChangesTool(params, ctx, signal));
 			},
 		});
 
@@ -635,8 +642,8 @@ export default function trioExtension(pi: ExtensionAPI) {
 			}),
 			defaultActive: false,
 			executionMode: "sequential",
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				return toPiToolResult(await controller.handleApproveTool(params, ctx));
+			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+				return toPiToolResult(await controller.handleApproveTool(params, ctx, signal));
 			},
 		});
 	}
@@ -727,13 +734,13 @@ export default function trioExtension(pi: ExtensionAPI) {
 
 	pi.on("tool_call", (event, ctx) => controller.handleToolCall(event, ctx));
 
-	pi.on("context", async (event) => {
-		const result = controller.handleContext(event.messages as Parameters<typeof controller.handleContext>[0]);
+	pi.on("context", async (event, ctx) => {
+		const result = controller.handleContext(event.messages as Parameters<typeof controller.handleContext>[0], ctx);
 		return result ? { messages: result.messages as unknown as typeof event.messages } : undefined;
 	});
 
-	pi.on("before_agent_start", (event, ctx) => {
-		controller.handleBeforeAgentStart({ messageType: event.messageType }, ctx);
+	pi.on("before_agent_start", async (event, ctx) => {
+		await controller.handleBeforeAgentStart({ messageType: event.messageType }, ctx);
 	});
 
 	pi.on("session_compact", () => {
@@ -744,16 +751,16 @@ export default function trioExtension(pi: ExtensionAPI) {
 		await controller.handleAgentEnd(ctx);
 	});
 
-	pi.on("model_select", (_event, ctx) => {
-		controller.handleModelChange(ctx);
+	pi.on("model_select", async (_event, ctx) => {
+		await controller.handleModelChange(ctx);
 	});
 
 	pi.on("session_before_switch", () => {
-		controller.invalidatePendingApproval("session switch");
+		controller.handleSessionChange("session switch");
 	});
 
 	pi.on("session_before_fork", () => {
-		controller.invalidatePendingApproval("session fork");
+		controller.handleSessionChange("session fork");
 	});
 
 	pi.on("session_tree", async (_event, ctx) => {

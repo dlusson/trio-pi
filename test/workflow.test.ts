@@ -1253,3 +1253,513 @@ test("T10: model switch failures restore state without misleading status or leak
 		assert.match(host.notifications.map((n) => n.message).join("\n"), /could not fully restore.*model prov\/original: model not found/i);
 	}
 });
+
+test("Review: a stopped workflow cannot be revived by a delayed executor switch", async () => {
+	const { host, controller, ctx } = setup();
+	await startWorkflow(host, controller, ctx);
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const setModel = host.setModel.bind(host);
+	host.setModel = async (context, ref) => {
+		if (ref.model === "executor") {
+			entered.resolve();
+			await release.promise;
+		}
+		return setModel(context, ref);
+	};
+	host.ui.nextApproval({ kind: "approve" });
+	const abort = new AbortController();
+	const delegation = controller.handleDelegateTool(handoffParams(), ctx, abort.signal);
+	await entered.promise;
+	abort.abort();
+	const stopped = controller.stopWorkflow(ctx);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	release.resolve();
+	const [result] = await Promise.allSettled([delegation, stopped]);
+	await stopped;
+	assert.equal(controller.getState()?.active, false);
+	assert.equal(host.lastPersistedState()?.phase, "idle");
+	assert.equal(host.activeModel?.model, "original");
+	assert.equal(host.activeTools.includes(TRANSITION_TOOLS.submit), false);
+	if (result.status === "fulfilled") assert.notEqual(result.value.details?.executed, true);
+});
+
+test("Review: a different active model cannot inherit an approved execution", async () => {
+	const { host, controller, ctx } = setup();
+	await startWorkflow(host, controller, ctx);
+	await delegateAndApprove(host, controller, ctx);
+	host.activeModel = { provider: "prov", model: "other" };
+	await controller.handleModelChange(ctx);
+	controller.handleBeforeAgentStart({ messageType: "user" }, ctx);
+	const edit = controller.handleToolCall({ toolName: "edit", toolCallId: "different-model" }, ctx);
+	const inherited = controller.getState()?.phase === "executing" &&
+		host.getActiveModel()?.model === "other" && !edit?.block;
+	assert.equal(inherited, false, "different model was allowed to edit under the old approval");
+});
+
+test("Review: the Pi 1.10 max thinking level survives persistence", async () => {
+	const { parsePersistedWorkflowState } = await import("../src/core.ts");
+	const { host, controller, ctx } = setup();
+	// Model the Pi host's broader ThinkingLevel union without editing the test double.
+	Object.assign(host, { thinkingLevel: "max" });
+	await startWorkflow(host, controller, ctx);
+	assert.equal(parsePersistedWorkflowState(host.lastPersistedState())?.original.thinkingLevel, "max");
+});
+
+test("Review: asking a settled question again cannot create unreadable state", async () => {
+	const { applyQuestionResolve, applyQuestionRound, markUserReplyReceived, normalizePlanningState } = await import("../src/core.ts");
+	const question = { id: "Q1", title: "Rows", question: "Export all rows?", recommendation: "Yes" };
+	const round = applyQuestionRound(createPlanningState(), [question]);
+	const settled = applyQuestionResolve(markUserReplyReceived(round), [
+		{ questionId: "Q1", status: "answered", decision: "All rows" },
+	]);
+	let reopened;
+	try {
+		reopened = applyQuestionRound(settled, [question]);
+	} catch (error) {
+		// A clear rejection is also safe, provided no new invalid state was created.
+		assert.match(String(error), /Q1|settled|already answered/i);
+		assert.ok(normalizePlanningState(settled));
+		return;
+	}
+	assert.ok(normalizePlanningState(reopened), "an accepted round must survive the persistence parser");
+	assert.equal(reopened.decisions.some((item) => item.id === "Q1"), false);
+});
+
+async function flushAsyncRestoration(host: FakeHost, predicate: () => boolean): Promise<void> {
+	for (let index = 0; index < 20 && !predicate(); index++) {
+		await new Promise<void>((resolve) => setImmediate(resolve));
+	}
+	assert.equal(predicate(), true, "state restoration did not settle");
+}
+
+test("Review fix: abort, branch change and delayed non-delegate role switches cannot revive stopped work", async () => {
+	// Abort alone during delayed executor selection stops and restores without needing /trio stop.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const originalSetModel = host.setModel.bind(host);
+		host.setModel = async (context, ref) => {
+			if (ref.model === "executor") {
+				entered.resolve();
+				await release.promise;
+			}
+			return originalSetModel(context, ref);
+		};
+		host.ui.nextApproval({ kind: "approve" });
+		const abort = new AbortController();
+		const delegation = controller.handleDelegateTool(handoffParams(), ctx, abort.signal);
+		await entered.promise;
+		abort.abort();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(controller.getState()?.active, false, "abort marks the workflow as stopping immediately");
+		assert.equal(controller.handleToolCall({ toolName: "edit", toolCallId: "during-abort" }, ctx)?.block, true);
+		release.resolve();
+		const result = await delegation;
+		assert.notEqual(result.details?.executed, true);
+		await flushAsyncRestoration(host, () => host.activeModel?.model === "original" && host.activeTools.length === 4);
+		assert.equal(controller.getState()?.active, false);
+		assert.equal(controller.getState()?.phase, "idle");
+		assert.equal(controller.getState()?.approvedHandoff, undefined);
+		assert.equal(host.lastPersistedState()?.phase, "idle");
+		assert.equal(host.activeModel?.model, "original");
+		assert.deepEqual(host.activeTools, ["read", "bash", "edit", "write"]);
+		assert.equal(
+			host.calls.some((entry) => entry.type === "persist" && entry.data?.phase === "executing"),
+			false,
+		);
+	}
+
+	// Branch change during delayed executor selection reloads safely instead of committing execution.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const originalSetModel = host.setModel.bind(host);
+		host.setModel = async (context, ref) => {
+			if (ref.model === "executor") {
+				entered.resolve();
+				await release.promise;
+			}
+			return originalSetModel(context, ref);
+		};
+		host.ui.nextApproval({ kind: "approve" });
+		const delegation = controller.handleDelegateTool(handoffParams(), ctx);
+		await entered.promise;
+		host.sessionIdentity = { sessionId: "session-2", branchLeafId: "leaf-2" };
+		const branchReload = controller.handleSessionTree(ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		release.resolve();
+		await Promise.allSettled([delegation, branchReload]);
+		await branchReload;
+		const state = controller.getState();
+		assert.notEqual(state?.phase, "executing");
+		assert.equal(state?.approvedHandoff, undefined);
+		assert.equal(
+			host.calls.some((entry) => entry.type === "persist" && entry.data?.phase === "executing"),
+			false,
+		);
+		assert.equal(host.activeTools.includes(TRANSITION_TOOLS.submit), false);
+		assert.equal(host.activeModel?.model, "planner");
+		assert.ok(host.activeTools.includes(PLANNING_TOOLS.round));
+	}
+
+	// Stop during delayed reviewer selection on submit restores original state without reviewing leaks.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		await delegateAndApprove(host, controller, ctx);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const originalSetModel = host.setModel.bind(host);
+		host.setModel = async (context, ref) => {
+			if (ref.model === "reviewer") {
+				entered.resolve();
+				await release.promise;
+			}
+			return originalSetModel(context, ref);
+		};
+		const submit = controller.handleSubmitTool(
+			{ summary: "Implemented", testsRun: ["npm test"], unresolvedIssues: [] },
+			ctx,
+		);
+		await entered.promise;
+		const stopped = controller.stopWorkflow(ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		release.resolve();
+		await Promise.allSettled([submit, stopped]);
+		await stopped;
+		assert.equal(controller.getState()?.active, false);
+		assert.equal(controller.getState()?.phase, "idle");
+		assert.equal(host.activeModel?.model, "original");
+		assert.deepEqual(host.activeTools, ["read", "bash", "edit", "write"]);
+		assert.equal(host.activeTools.includes(TRANSITION_TOOLS.revise), false);
+		assert.equal(
+			host.calls.some((entry) => entry.type === "persist" && entry.data?.phase === "reviewing"),
+			false,
+		);
+	}
+
+	// Stale rollback/delegation from an old workflow cannot overwrite a newly started workflow.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx, "First task");
+		const oldWorkflowId = controller.getState()?.workflowId;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const originalSetModel = host.setModel.bind(host);
+		let delayExecutor = true;
+		host.setModel = async (context, ref) => {
+			if (delayExecutor && ref.model === "executor") {
+				delayExecutor = false;
+				entered.resolve();
+				await release.promise;
+			}
+			return originalSetModel(context, ref);
+		};
+		host.ui.nextApproval({ kind: "approve" });
+		const abort = new AbortController();
+		const oldDelegation = controller.handleDelegateTool(handoffParams(), ctx, abort.signal);
+		await entered.promise;
+		abort.abort();
+		const oldStop = controller.stopWorkflow(ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		release.resolve();
+		await Promise.allSettled([oldDelegation, oldStop]);
+		await oldStop;
+		await startWorkflow(host, controller, ctx, "Second task");
+		const newState = controller.getState()!;
+		assert.equal(newState.active, true);
+		assert.equal(newState.phase, "planning");
+		assert.equal(newState.task, "Second task");
+		assert.notEqual(newState.workflowId, oldWorkflowId);
+		assert.equal(host.activeModel?.model, "planner");
+		assert.ok(host.activeTools.includes(PLANNING_TOOLS.round));
+		assert.equal(host.activeTools.includes(TRANSITION_TOOLS.submit), false);
+		assert.equal(newState.approvedHandoff, undefined);
+	}
+});
+
+test("Review fix: external model drift stops execution, call-time checks block, while internal role switches and reviewer phase are accepted", async () => {
+	// Normal internal role transitions and model_select events do not trigger drift, and reviewer is not compared to executor.
+	{
+		const { host, controller, ctx } = setup();
+		const originalSetModel = host.setModel.bind(host);
+		host.setModel = async (context, ref) => {
+			const selected = await originalSetModel(context, ref);
+			// Emulate Pi emitting model_select while the internal setModel await is still in flight.
+			await controller.handleModelChange(ctx);
+			return selected;
+		};
+		await startWorkflow(host, controller, ctx);
+		assert.equal(controller.getState()?.phase, "planning");
+		assert.equal(host.activeModel?.model, "planner");
+		await delegateAndApprove(host, controller, ctx);
+		assert.equal(controller.getState()?.phase, "executing");
+		assert.equal(host.activeModel?.model, "executor");
+		await controller.handleModelChange(ctx);
+		assert.equal(controller.getState()?.phase, "executing", "executor matching config and approval must not drift");
+		await controller.handleSubmitTool({ summary: "Done", testsRun: ["test"], unresolvedIssues: [] }, ctx);
+		assert.equal(controller.getState()?.phase, "reviewing");
+		assert.equal(host.activeModel?.model, "reviewer");
+		// Reviewing legitimately runs the reviewer model; it must not be compared against the executor.
+		await controller.handleModelChange(ctx);
+		assert.equal(controller.getState()?.phase, "reviewing");
+		assert.equal(controller.getState()?.approvedHandoff?.snapshotId !== undefined, true);
+		await controller.handleRequestChangesTool(
+			{ issues: ["Fix"], requiredChanges: ["Fix"], newScope: false },
+			ctx,
+		);
+		assert.equal(controller.getState()?.phase, "executing");
+		assert.equal(host.activeModel?.model, "executor");
+		await controller.handleSubmitTool({ summary: "Fixed", testsRun: ["test"], unresolvedIssues: [] }, ctx);
+		assert.equal(controller.getState()?.phase, "reviewing");
+		await controller.handleApproveTool({ summary: "Approved", remainingConcerns: [] }, ctx);
+		assert.equal(controller.getState()?.phase, "finalizing");
+		assert.equal(host.activeModel?.model, "planner");
+		await controller.handleModelChange(ctx);
+		assert.equal(controller.getState()?.phase, "finalizing");
+		assert.equal(host.modelChangesTo("prov/other"), 0);
+	}
+
+	// Manual model cycling while executing stops and restores original state/approval.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		await delegateAndApprove(host, controller, ctx);
+		host.activeModel = { provider: "prov", model: "other" };
+		await controller.handleModelChange(ctx);
+		assert.equal(controller.getState()?.active, false);
+		assert.equal(controller.getState()?.phase, "idle");
+		assert.equal(controller.getState()?.approvedHandoff, undefined);
+		assert.equal(host.lastPersistedState()?.phase, "idle");
+		assert.equal(host.activeModel?.model, "original");
+		assert.deepEqual(host.activeTools, ["read", "bash", "edit", "write"]);
+		assert.match(host.notifications.map((notice) => notice.message).join("\n"), /fresh confirmation|model_drift|active model/i);
+	}
+
+	// External model change without a matching model_select event is caught at call time before any tool runs.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		await delegateAndApprove(host, controller, ctx);
+		host.activeModel = { provider: "prov", model: "other" };
+		const blocked = controller.handleToolCall({ toolName: "edit", toolCallId: "drift-edit" }, ctx);
+		assert.equal(blocked?.block, true);
+		assert.match(blocked?.reason ?? "", /active model|does not match/i);
+		assert.equal(controller.getState()?.active, false);
+		assert.equal(controller.getState()?.approvedHandoff, undefined);
+		await flushAsyncRestoration(host, () => host.activeModel?.model === "original" && !host.activeTools.includes(TRANSITION_TOOLS.submit));
+		assert.deepEqual(host.activeTools, ["read", "bash", "edit", "write"]);
+	}
+
+	// Config destination drift without changing the active model also blocks at call time and stops.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		await delegateAndApprove(host, controller, ctx);
+		host.config = testConfig({
+			executor: { provider: "prov", model: "other", thinkingLevel: "high" },
+		});
+		const blocked = controller.handleToolCall({ toolName: "edit", toolCallId: "config-drift-edit" }, ctx);
+		assert.equal(blocked?.block, true);
+		assert.equal(controller.getState()?.active, false);
+		assert.equal(controller.getState()?.approvedHandoff, undefined);
+		await flushAsyncRestoration(host, () => host.activeModel?.model === "original");
+	}
+});
+
+test("Review fix: max thinking levels validate and round-trip, and settled/reopened questions stay parser-readable", async () => {
+	const { parsePersistedWorkflowState, normalizePlanningState, prepareRestoredWorkflowState } = await import("../src/core.ts");
+	// max is accepted in config and survives persisted state/restore.
+	const maxConfig = testConfig({ planner: { provider: "prov", model: "planner", thinkingLevel: "max" } });
+	assert.equal(maxConfig.planner.thinkingLevel, "max");
+	{
+		const { host, controller, ctx } = setup({ config: maxConfig });
+		host.thinkingLevel = "max";
+		await startWorkflow(host, controller, ctx);
+		const persisted = host.lastPersistedState()!;
+		assert.equal(persisted.original.thinkingLevel, "max");
+		const parsed = parsePersistedWorkflowState(persisted);
+		assert.equal(parsed?.original.thinkingLevel, "max");
+		const restored = prepareRestoredWorkflowState(parsed, {
+			currentActiveTools: ["read", "bash"],
+			availableTools: host.getAllTools() as any,
+			newWorkflowId: "resume-max",
+		});
+		assert.equal(restored.state?.original.thinkingLevel, "max");
+		await controller.stopWorkflow(ctx);
+		assert.equal(host.thinkingLevel, "max");
+	}
+
+	// Settled Q1 cannot be silently reused; a fresh reopened question must round-trip through compaction/reload and block approval.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		await controller.handlePlanRoundTool(
+			{ questions: [{ id: "Q1", title: "Rows", question: "Export all rows?", recommendation: "Yes" }] },
+			ctx,
+		);
+		controller.handleBeforeAgentStart({ messageType: "user" }, ctx);
+		await controller.handlePlanResolveTool(
+			{ updates: [{ questionId: "Q1", status: "answered", decision: "All rows" }] },
+			ctx,
+		);
+		assert.ok(normalizePlanningState(controller.getState()!.planning));
+		await assert.rejects(
+			() =>
+				controller.handlePlanRoundTool(
+					{ questions: [{ id: "Q1", title: "Rows", question: "Export all rows?", recommendation: "Yes" }] },
+					ctx,
+				),
+			/already settled.*Q1|Q1.*already settled/i,
+		);
+		const afterRejectedReuse = controller.getState()!.planning!;
+		assert.deepEqual(afterRejectedReuse.openQuestions, []);
+		assert.deepEqual(afterRejectedReuse.decisions.map((decision) => [decision.id, decision.decision]), [["Q1", "All rows"]]);
+		assert.ok(normalizePlanningState(parsePersistedWorkflowState(host.lastPersistedState())?.planning));
+
+		// Reopen the topic with a fresh stable ID (Q2) rather than corrupting Q1.
+		await controller.handlePlanRoundTool(
+			{
+				questions: [
+					{
+						id: "Q2",
+						title: "Rows reopened",
+						question: "Should the export now use the current page only?",
+						recommendation: "No — keep all filtered rows unless you want a page-only export.",
+					},
+				],
+			},
+			ctx,
+		);
+		const withOpenQuestion = host.lastPersistedState()!;
+		const parsedOpen = parsePersistedWorkflowState(withOpenQuestion);
+		assert.ok(parsedOpen);
+		assert.ok(normalizePlanningState(parsedOpen!.planning));
+		assert.deepEqual(parsedOpen!.planning?.openQuestions.map((question) => question.id), ["Q2"]);
+		assert.deepEqual(parsedOpen!.planning?.decisions.map((decision) => decision.id), ["Q1"]);
+		const restoredOpen = prepareRestoredWorkflowState(parsedOpen, {
+			currentActiveTools: ["read", "bash", "edit", "write"],
+			availableTools: host.getAllTools() as any,
+			newWorkflowId: "resume-open",
+		});
+		assert.equal(restoredOpen.state?.planning?.pendingReply, true);
+		assert.deepEqual(restoredOpen.state?.planning?.openQuestions.map((question) => question.id), ["Q2"]);
+		await assert.rejects(
+			() => controller.handleDelegateTool(handoffParams(), ctx),
+			/Open planning questions/,
+		);
+		controller.handleCompaction();
+		const context = controller.handleContext([], ctx);
+		const contextText = context?.messages.map((message) => String(message.content ?? "")).join("\n") ?? "";
+		assert.match(contextText, /Q2 Rows reopened/);
+		assert.match(contextText, /Q1 Rows: All rows/);
+		assert.match(contextText, /Waiting for the user's reply/);
+
+		// After a genuine user reply, update the settled Q1 decision and settle Q2, then approval can proceed.
+		controller.handleBeforeAgentStart({ messageType: "user" }, ctx);
+		await controller.handlePlanResolveTool(
+			{
+				updates: [
+					{ questionId: "Q1", status: "answered", decision: "Current page only" },
+					{ questionId: "Q2", status: "answered", decision: "Current page only" },
+				],
+			},
+			ctx,
+		);
+		const finalState = controller.getState()!.planning!;
+		assert.deepEqual(finalState.openQuestions, []);
+		assert.deepEqual(finalState.decisions.map((decision) => [decision.id, decision.decision]), [
+			["Q1", "Current page only"],
+			["Q2", "Current page only"],
+		]);
+		assert.ok(normalizePlanningState(finalState));
+		const pending = controller.handleDelegateTool(
+			handoffParams({
+				decisions: finalState.decisions.map((decision) => ({
+					questionId: decision.id,
+					decision: decision.decision,
+				})),
+			}),
+			ctx,
+		);
+		assert.equal(host.ui.pending.length, 1);
+		host.ui.pending[0].resolve({ kind: "cancel" });
+		await pending;
+	}
+});
+
+test("Review fix: tool abort signals and session switch events invalidate delayed non-delegate transitions", async () => {
+	// Abort signal during delayed reviewer switch on submit restores original state with no review commit.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		await delegateAndApprove(host, controller, ctx);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const originalSetModel = host.setModel.bind(host);
+		host.setModel = async (context, ref) => {
+			if (ref.model === "reviewer") {
+				entered.resolve();
+				await release.promise;
+			}
+			return originalSetModel(context, ref);
+		};
+		const abort = new AbortController();
+		const submit = controller.handleSubmitTool(
+			{ summary: "Implemented", testsRun: ["npm test"], unresolvedIssues: [] },
+			ctx,
+			abort.signal,
+		);
+		await entered.promise;
+		abort.abort();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		release.resolve();
+		const result = await submit;
+		assert.equal(result.terminate, true);
+		assert.notEqual(result.details?.executed, true);
+		await flushAsyncRestoration(host, () => host.activeModel?.model === "original" && !host.activeTools.includes(TRANSITION_TOOLS.submit));
+		assert.equal(controller.getState()?.active, false);
+		assert.equal(controller.getState()?.phase, "idle");
+		assert.equal(controller.getState()?.approvedHandoff, undefined);
+		assert.deepEqual(host.activeTools, ["read", "bash", "edit", "write"]);
+		assert.equal(
+			host.calls.some((entry) => entry.type === "persist" && entry.data?.phase === "reviewing"),
+			false,
+		);
+	}
+
+	// Session switch notification invalidates a delayed executor transition before it can commit or persist.
+	{
+		const { host, controller, ctx } = setup();
+		await startWorkflow(host, controller, ctx);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const originalSetModel = host.setModel.bind(host);
+		host.setModel = async (context, ref) => {
+			if (ref.model === "executor") {
+				entered.resolve();
+				await release.promise;
+			}
+			return originalSetModel(context, ref);
+		};
+		host.ui.nextApproval({ kind: "approve" });
+		const delegation = controller.handleDelegateTool(handoffParams(), ctx);
+		await entered.promise;
+		controller.handleSessionChange("session switch");
+		release.resolve();
+		const result = await delegation;
+		assert.notEqual(result.details?.executed, true);
+		assert.equal(controller.getState()?.phase, "planning");
+		assert.equal(controller.getState()?.approvedHandoff, undefined);
+		assert.equal(host.activeTools.includes(TRANSITION_TOOLS.submit), false);
+		assert.equal(
+			host.calls.some((entry) => entry.type === "persist" && entry.data?.phase === "executing"),
+			false,
+		);
+	}
+});

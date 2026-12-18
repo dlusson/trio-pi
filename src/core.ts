@@ -18,7 +18,7 @@ export type PlanningToolName = (typeof PLANNING_TOOLS)[keyof typeof PLANNING_TOO
 export type TrioControlToolName = TransitionToolName | PlanningToolName;
 export type TrioPhase = "idle" | "planning" | "executing" | "reviewing" | "finalizing";
 export type PlanningSubstate = "investigating" | "awaiting_answers" | "ready_for_confirmation";
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export const INSPECTION_TOOL_NAMES = ["read", "grep", "find", "ls"] as const;
 export const ALL_CONTROL_TOOL_NAMES: readonly string[] = [
@@ -143,7 +143,7 @@ export interface ToolPolicyInfo {
 
 export type AvailableTool = string | ToolPolicyInfo;
 
-const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh"]);
+const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const PHASES = new Set<TrioPhase>(["idle", "planning", "executing", "reviewing", "finalizing"]);
 const PLANNING_SUBSTATES = new Set<PlanningSubstate>(["investigating", "awaiting_answers", "ready_for_confirmation"]);
 const QUESTION_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
@@ -413,6 +413,14 @@ export function applyQuestionRound(planning: PlanningState, questions: QuestionI
 	}
 
 	const existingOpenIds = new Set(next.openQuestions.map((question) => question.id));
+	const settledIds = new Set(next.decisions.map((decision) => decision.id));
+	for (const id of roundIds) {
+		if (settledIds.has(id)) {
+			throw new Error(
+				`Question ${id} is already settled; revise a settled answer with trio_plan_resolve after a new user reply, or use a fresh question ID. Reusing a settled ID is not allowed.`,
+			);
+		}
+	}
 	for (const existingId of existingOpenIds) {
 		if (!roundIds.has(existingId)) {
 			throw new Error(
@@ -420,8 +428,6 @@ export function applyQuestionRound(planning: PlanningState, questions: QuestionI
 			);
 		}
 	}
-
-	const settledIds = new Set(next.decisions.map((decision) => decision.id));
 	for (const question of normalized) {
 		for (const dependency of question.dependsOn) {
 			if (roundIds.has(dependency)) {

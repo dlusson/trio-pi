@@ -1,0 +1,592 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import test, { after } from "node:test";
+import { pathToFileURL } from "node:url";
+import { TRIO_STATE_ENTRY } from "../src/core.ts";
+
+function isUsablePiNodeModules(dir: string): boolean {
+	return (
+		existsSync(join(dir, "@earendil-works/pi-coding-agent/package.json")) &&
+		existsSync(join(dir, "@earendil-works/pi-tui/package.json")) &&
+		existsSync(join(dir, "typebox/package.json"))
+	);
+}
+
+function findPiNodeModules(): string {
+	const candidates: string[] = [];
+	const add = (dir: string | undefined) => {
+		if (dir) candidates.push(dir);
+	};
+	add(process.env.PI_NODE_MODULES);
+	if (process.env.PI_PACKAGE_DIR) add(resolve(process.env.PI_PACKAGE_DIR, "..", ".."));
+	const installRoots: string[] = [];
+	if (process.env.PI_MANAGED_INSTALL_ROOT) installRoots.push(process.env.PI_MANAGED_INSTALL_ROOT);
+	try {
+		const piPath = execFileSync("sh", ["-c", "command -v pi"], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		if (piPath) {
+			let resolved = piPath;
+			try {
+				resolved = realpathSync(piPath);
+			} catch {
+				// The launcher may be a shell script rather than a symlink.
+			}
+			const agentDir = dirname(dirname(resolved));
+			installRoots.push(join(agentDir, "install"));
+		}
+	} catch {
+		// pi may not be on PATH; the homedir fallback below covers managed installs.
+	}
+	const home = process.env.HOME ?? homedir();
+	installRoots.push(join(home, ".pi", "agent", "install"));
+	for (const root of installRoots) {
+		try {
+			const version = readFileSync(join(root, "current-version"), "utf8").trim();
+			if (version) add(join(root, "releases", version, "node_modules"));
+		} catch {
+			// No managed current-version marker.
+		}
+		try {
+			const releasesDir = join(root, "releases");
+			for (const entry of readdirSync(releasesDir).sort().reverse()) {
+				add(join(releasesDir, entry, "node_modules"));
+			}
+		} catch {
+			// No releases directory.
+		}
+	}
+	for (let dir = process.cwd(); ; dir = dirname(dir)) {
+		add(join(dir, "node_modules"));
+		if (dir === dirname(dir)) break;
+	}
+	for (const candidate of candidates) {
+		if (isUsablePiNodeModules(candidate)) return candidate;
+	}
+	throw new Error(
+		"Adapter tests require the installed Pi 1.10 host packages (@earendil-works/pi-coding-agent and @earendil-works/pi-tui) and typebox. Set PI_NODE_MODULES to a node_modules directory containing them.",
+	);
+}
+
+let cachedPiNodeModules: string | undefined;
+function piNodeModules(): string {
+	if (!cachedPiNodeModules) cachedPiNodeModules = findPiNodeModules();
+	return cachedPiNodeModules;
+}
+
+function piParentUrl(): string {
+	return pathToFileURL(join(piNodeModules(), "@earendil-works/pi-coding-agent/package.json")).href;
+}
+
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		try {
+			return nextResolve(specifier, context);
+		} catch (error) {
+			if (specifier.startsWith("@earendil-works/") || specifier === "typebox") {
+				return nextResolve(specifier, { ...context, parentURL: piParentUrl() });
+			}
+			throw error;
+		}
+	},
+});
+
+const { default: trioExtension } = await import("../src/index.ts");
+const piTui = await import("@earendil-works/pi-tui");
+const piCoding = await import("@earendil-works/pi-coding-agent");
+const { wrapRegisteredTool } = piCoding;
+const { matchesKey, visibleWidth, Key, KeybindingsManager, TUI_KEYBINDINGS } = piTui;
+
+const CONFIG = {
+	planner: { provider: "prov", model: "planner" },
+	executor: { provider: "prov", model: "executor" },
+	reviewer: { provider: "prov", model: "reviewer" },
+};
+
+const tempRoot = mkdtempSync(join(tmpdir(), "trio-adapter-test-"));
+const agentDir = join(tempRoot, "agent");
+mkdirSync(agentDir, { recursive: true });
+writeFileSync(join(agentDir, "trio.json"), JSON.stringify(CONFIG, null, 2));
+const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+process.env.PI_CODING_AGENT_DIR = agentDir;
+after(() => {
+	if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	rmSync(tempRoot, { recursive: true, force: true });
+});
+
+function makeModel(id: string) {
+	return {
+		id,
+		name: id,
+		provider: "prov",
+		api: "openai-completions",
+		baseUrl: "https://example.invalid",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 100_000,
+		maxTokens: 8192,
+	};
+}
+
+function builtinTool(name: string) {
+	return {
+		name,
+		description: `${name} tool`,
+		parameters: { type: "object", properties: {} },
+		sourceInfo: { source: "builtin", path: `builtin:${name}`, scope: "temporary", origin: "top-level" },
+		exposure: "direct",
+	};
+}
+
+function handoffParams(overrides: Record<string, unknown> = {}) {
+	return {
+		task: "Add CSV export to the orders table.",
+		scope: "Add a CSV export action to the orders table using the current filters.",
+		exclusions: ["No scheduled exports"],
+		decisions: [],
+		constraints: ["Use existing permission checks"],
+		plan: [
+			"Add export button to the orders toolbar",
+			"Generate CSV from current filtered rows",
+			"Add tests for filtered rows and permission checks",
+		],
+		acceptanceCriteria: ["CSV download matches filtered rows"],
+		relevantFiles: ["src/orders.ts", "test/orders.test.ts"],
+		...overrides,
+	};
+}
+
+function createHarness() {
+	const projectDir = join(tempRoot, `project-${Math.random().toString(36).slice(2, 10)}`);
+	mkdirSync(join(projectDir, "src"), { recursive: true });
+	mkdirSync(join(projectDir, "test"), { recursive: true });
+	const models = new Map<string, ReturnType<typeof makeModel>>();
+	for (const id of ["planner", "executor", "reviewer", "original", "other"]) {
+		const model = makeModel(id);
+		models.set(`prov/${id}`, model);
+	}
+
+	const logs: Array<Record<string, unknown>> = [];
+	const entries: Array<Record<string, unknown>> = [];
+	const handlers = new Map<string, Array<(...args: any[]) => any>>();
+	const registeredTools = new Map<string, any>();
+	const registeredCommands = new Map<string, any>();
+	const allTools: any[] = [
+		builtinTool("read"),
+		builtinTool("grep"),
+		builtinTool("find"),
+		builtinTool("ls"),
+		builtinTool("bash"),
+		builtinTool("edit"),
+		builtinTool("write"),
+		{
+			name: "custom_tool",
+			description: "custom",
+			parameters: { type: "object", properties: {} },
+			sourceInfo: { source: "extension", path: "/tmp/custom.ts", scope: "user", origin: "top-level" },
+			exposure: "direct",
+		},
+	];
+	let activeTools = ["read", "bash", "edit", "write"];
+	let thinkingLevel = "medium";
+	let revisionFeedback = "Keep headers and export the current page only.";
+	let activeComponent: any;
+	let componentResolve: (() => void) | undefined;
+	let componentPromise = Promise.resolve();
+	let renderRequests = 0;
+
+	const keybindings = new KeybindingsManager(TUI_KEYBINDINGS);
+	const theme = {
+		fg: (_color: string, text: string) => text,
+		bold: (text: string) => text,
+	};
+	const tui = {
+		terminal: { rows: 24, columns: 80 },
+		requestRender() {
+			renderRequests += 1;
+		},
+	};
+
+	const ctx: any = {
+		cwd: projectDir,
+		mode: "tui",
+		hasUI: true,
+		isProjectTrusted: () => false,
+		model: models.get("prov/original"),
+		modelRegistry: {
+			find(provider: string, id: string) {
+				return models.get(`${provider}/${id}`);
+			},
+			getAvailable() {
+				return [...models.values()];
+			},
+		},
+		getContextUsage: () => undefined,
+		isIdle: () => false,
+		waitForIdle: async () => {},
+		abort: () => {
+			logs.push({ type: "abort" });
+		},
+		sessionManager: {
+			getBranch: () => entries,
+			getEntries: () => entries,
+			getSessionId: () => "adapter-session",
+			getLeafId: () => "adapter-leaf",
+		},
+		ui: {
+			theme,
+			notify(message: string, type = "info") {
+				logs.push({ type: "notify", message, notifyType: type });
+			},
+			setStatus(key: string, text: string | undefined) {
+				logs.push({ type: "status", key, text });
+			},
+			async select() {
+				throw new Error("adapter test expected the TUI custom approval dialog, not select()");
+			},
+			async editor(_title: string, _prefill?: string) {
+				logs.push({ type: "editor" });
+				return revisionFeedback;
+			},
+			custom(factory: any) {
+				logs.push({ type: "custom" });
+				componentPromise = new Promise<void>((resolveComponent) => {
+					componentResolve = resolveComponent;
+				});
+				return new Promise((resolveDialog) => {
+					const done = (value: unknown) => {
+						logs.push({ type: "customDone", value });
+						if (activeComponent?.dispose) {
+							try {
+								activeComponent.dispose();
+							} catch {
+								// dispose is best-effort in Pi too
+							}
+						}
+						resolveDialog(value);
+					};
+					const maybe = factory(tui, theme, keybindings, done);
+					Promise.resolve(maybe).then((component) => {
+						activeComponent = component;
+						componentResolve?.();
+						componentResolve = undefined;
+					});
+				});
+			},
+		},
+	};
+
+	const pi: any = {
+		registerTool(definition: any) {
+			registeredTools.set(definition.name, definition);
+			allTools.push({
+				name: definition.name,
+				description: definition.description,
+				parameters: definition.parameters,
+				sourceInfo: { source: "extension", path: `/tmp/${definition.name}.ts`, scope: "user", origin: "top-level" },
+				exposure: definition.exposure ?? "direct",
+				reachesTools: definition.reachesTools,
+			});
+			logs.push({ type: "registerTool", name: definition.name, defaultActive: definition.defaultActive });
+		},
+		registerCommand(name: string, options: any) {
+			registeredCommands.set(name, options);
+		},
+		on(event: string, handler: (...args: any[]) => any) {
+			const list = handlers.get(event) ?? [];
+			list.push(handler);
+			handlers.set(event, list);
+			return () => {
+				const index = list.indexOf(handler);
+				if (index >= 0) list.splice(index, 1);
+			};
+		},
+		getAllTools: () => allTools,
+		getActiveTools: () => [...activeTools],
+		setActiveTools(names: string[]) {
+			activeTools = [...names];
+			logs.push({ type: "setActiveTools", names: [...names] });
+		},
+		getThinkingLevel: () => thinkingLevel,
+		setThinkingLevel(level: string) {
+			thinkingLevel = level;
+			logs.push({ type: "setThinkingLevel", level });
+		},
+		appendEntry(customType: string, data: unknown) {
+			entries.push({ type: "custom", customType, data: structuredClone(data) });
+			logs.push({ type: "persist", customType, data: structuredClone(data) });
+		},
+		sendMessage(message: unknown, options?: unknown) {
+			logs.push({ type: "sendMessage", message, options });
+		},
+		sendUserMessage() {},
+		async setModel(model: any) {
+			const previousModel = ctx.model;
+			ctx.model = model;
+			logs.push({ type: "setModel", key: `${model.provider}/${model.id}` });
+			for (const handler of handlers.get("model_select") ?? []) {
+				await handler({ type: "model_select", model, previousModel, source: "set" }, ctx);
+			}
+			return true;
+		},
+		onModelSelect() {},
+		getFlag: () => undefined,
+	};
+	trioExtension(pi);
+
+	async function fire(event: string, payload: Record<string, unknown> = {}) {
+		for (const handler of handlers.get(event) ?? []) {
+			await handler({ type: event, ...payload }, ctx);
+		}
+	}
+
+	async function start(task: string) {
+		const command = registeredCommands.get("trio");
+		assert.ok(command, "/trio command was not registered");
+		await command.handler(`start ${task}`, ctx);
+	}
+
+	async function beginApproval(params: Record<string, unknown>) {
+		const definition = registeredTools.get("trio_delegate_to_executor");
+		assert.ok(definition, "delegate tool was not registered by workflow startup");
+		assert.equal(definition.defaultActive, false);
+		const wrapped = wrapRegisteredTool(
+			{ definition, sourceInfo: { source: "extension", path: "/tmp/trio.ts", scope: "user", origin: "top-level" } },
+			{ createToolContext: () => ctx },
+		);
+		const resultPromise = wrapped.execute("adapter-call", params, undefined, undefined);
+		await componentPromise;
+		assert.ok(activeComponent, "approval component was not created");
+		return { resultPromise, component: activeComponent };
+	}
+
+	function pressedKey(id: string): string {
+		const sequences: Record<string, string> = {
+			enter: "\r",
+			escape: "\x1b",
+			up: "\x1b[A",
+			down: "\x1b[B",
+			end: "\x1b[F",
+			home: "\x1b[H",
+			pageDown: "\x1b[6~",
+			pageUp: "\x1b[5~",
+		};
+		const sequence = sequences[id];
+		assert.ok(sequence, `no test sequence for ${id}`);
+		assert.equal(matchesKey(sequence, id), true, `real Pi key matcher rejected ${id}`);
+		return sequence;
+	}
+
+	function currentState() {
+		for (let index = entries.length - 1; index >= 0; index--) {
+			const entry = entries[index];
+			if (entry.type === "custom" && entry.customType === TRIO_STATE_ENTRY) {
+				return entry.data as any;
+			}
+		}
+		return undefined;
+	}
+
+	return {
+		ctx,
+		pi,
+		logs,
+		entries,
+		get activeTools() {
+			return activeTools;
+		},
+		get thinkingLevel() {
+			return thinkingLevel;
+		},
+		get activeComponent() {
+			return activeComponent;
+		},
+		get renderRequests() {
+			return renderRequests;
+		},
+		get revisionFeedback() {
+			return revisionFeedback;
+		},
+		set revisionFeedback(value: string) {
+			revisionFeedback = value;
+		},
+		fire,
+		start,
+		beginApproval,
+		pressedKey,
+		currentState,
+		tui,
+		keybindings,
+	};
+}
+
+function assertLinesFit(lines: string[], width: number) {
+	assert.ok(lines.length > 0, "component returned no lines");
+	for (const line of lines) {
+		assert.ok(visibleWidth(line) <= width, `line exceeds width ${width}: ${JSON.stringify(line)} (width ${visibleWidth(line)})`);
+	}
+}
+
+test("Pi adapter TUI approval dialog renders, wraps, scrolls, sanitizes and enforces choices", async (t) => {
+	const longSteps = Array.from({ length: 14 }, (_, index) => `Step ${index + 1}: implement carefully with validation and tests`);
+	const longAcceptance = [
+		"CSV matches filtered rows",
+		"Permissions remain enforced",
+		"Existing orders table behavior is unchanged",
+		"Tests cover empty result and quoting",
+		"CSV download filename is deterministic",
+		"Large export messaging is clear",
+		"Ancillary toolbar layout stays intact",
+		"Final acceptance marker: ZZZ-LAST-ACCEPTANCE",
+	];
+	const taskWithTerminalText = "Add CSV export with \u001b[31mred-alert\u001b[0m and \u0007bell text.";
+	const params = handoffParams({
+		task: taskWithTerminalText,
+		scope: "Export using \u001b[32mgreen-scope\u001b[0m styling and \u001b]8;;https://evil.invalid\u0007link-text\u001b]8;;\u0007 plain text.",
+		plan: longSteps,
+		acceptanceCriteria: longAcceptance,
+	});
+
+	await t.test("first render at 80, narrow widths, resize, scroll to last acceptance criterion, and deliberate approval", async () => {
+		const harness = createHarness();
+		await harness.start(taskWithTerminalText);
+		assert.equal(harness.currentState()?.phase, "planning");
+		const { resultPromise, component } = await harness.beginApproval(params);
+
+		const at80 = component.render(80);
+		assertLinesFit(at80, 80);
+		const text80 = at80.join("\n");
+		assert.match(text80, /Trio plan approval/);
+		assert.match(text80, /Destination: prov\/executor/);
+		assert.equal(text80.includes("\u001b"), false, "untrusted terminal escapes must be stripped");
+		assert.match(text80, /red-alert/);
+		assert.match(text80, /green-scope/);
+		assert.match(text80, /link-text/);
+		assert.equal(text80.includes("red-alert\u001b"), false);
+		assert.match(text80, /→ Cancel/, "Cancel must be the safe default selection");
+		assert.ok(component.render(1).length > 0);
+		assertLinesFit(component.render(1), 1);
+
+		const narrow = component.render(29);
+		assertLinesFit(narrow, 29);
+		assert.equal(narrow.join("\n").includes("\u001b[31m"), false);
+		assert.equal(narrow.join("\n").includes("\u001b[32m"), false);
+		assert.equal(narrow.join("\n").includes("\u001b]"), false);
+		assert.equal(narrow.join("\n").includes("\u0007"), false);
+		const narrowText = narrow.join("\n");
+		assert.match(narrowText, /Trio plan approval/);
+		assert.match(narrowText, /Cancel/);
+		assert.ok(narrowText.length > 0);
+		const resized = component.render(72);
+		assertLinesFit(resized, 72);
+
+		const beforeScroll = component.render(60).join("\n");
+		assert.equal(beforeScroll.includes("ZZZ-LAST-ACCEPTANCE"), false, "long plan starts before the last acceptance criterion");
+		for (let index = 0; index < 30; index++) component.handleInput(harness.pressedKey("pageDown"));
+		const scrolled = component.render(60);
+		assertLinesFit(scrolled, 60);
+		const scrolledText = scrolled.join("\n");
+		assert.match(scrolledText, /ZZZ-LAST-ACCEPTANCE/);
+		assert.ok(harness.renderRequests > 0);
+		const atEnd = component.render(60).join("\n");
+		assert.match(atEnd, /ZZZ-LAST-ACCEPTANCE/);
+		component.handleInput(harness.pressedKey("home"));
+		assert.match(component.render(60).join("\n"), /Trio plan approval/);
+
+		// Cancel is selected by default: moving up twice reaches deliberate approval.
+		component.handleInput(harness.pressedKey("up"));
+		assert.match(component.render(60).join("\n"), /→ Revise/);
+		component.handleInput(harness.pressedKey("up"));
+		const approveView = component.render(60).join("\n");
+		assert.match(approveView, /→ Approve and execute/);
+		const modelSwitchesBefore = harness.logs.filter((entry) => entry.type === "setModel" && entry.key === "prov/executor").length;
+		component.handleInput(harness.pressedKey("enter"));
+		const result = await resultPromise;
+
+		assert.equal(result.details.executed, true);
+		assert.equal(harness.currentState().phase, "executing");
+		assert.equal(harness.ctx.model.id, "executor");
+		assert.ok(harness.activeTools.includes("trio_submit_for_review"));
+		assert.equal(
+			harness.logs.filter((entry) => entry.type === "setModel" && entry.key === "prov/executor").length,
+			modelSwitchesBefore + 1,
+		);
+		const persistedExecuting = harness.logs.filter(
+			(entry) => entry.type === "persist" && entry.data?.phase === "executing",
+		);
+		assert.equal(persistedExecuting.length, 1);
+		assert.match(result.content[0].text, /TRIO APPROVED PLAN/);
+		assert.match(result.content[0].text, /ZZZ-LAST-ACCEPTANCE/);
+	});
+
+	await t.test("Enter on the default cancels safely with no execution", async () => {
+		const harness = createHarness();
+		await harness.start("Add CSV export to the orders table.");
+		const { resultPromise, component } = await harness.beginApproval(handoffParams());
+		assert.match(component.render(60).join("\n"), /→ Cancel/);
+		component.handleInput(harness.pressedKey("enter"));
+		const result = await resultPromise;
+		assert.equal(result.terminate, true);
+		assert.notEqual(result.details?.executed, true);
+		assert.equal(harness.currentState()?.active, false);
+		assert.equal(harness.currentState()?.phase, "idle");
+		assert.equal(harness.ctx.model.id, "original");
+		assert.deepEqual(harness.activeTools, ["read", "bash", "edit", "write"]);
+		assert.equal(
+			harness.logs.some((entry) => entry.type === "setModel" && entry.key === "prov/executor"),
+			false,
+		);
+		assert.equal(
+			harness.logs.filter((entry) => entry.type === "persist" && entry.data?.phase === "executing").length,
+			0,
+		);
+	});
+
+	await t.test("Escape cancels safely with no execution", async () => {
+		const harness = createHarness();
+		await harness.start("Add CSV export to the orders table.");
+		const { resultPromise, component } = await harness.beginApproval(handoffParams());
+		component.handleInput(harness.pressedKey("escape"));
+		const result = await resultPromise;
+		assert.notEqual(result.details?.executed, true);
+		assert.equal(harness.currentState()?.active, false);
+		assert.equal(harness.currentState()?.phase, "idle");
+		assert.equal(harness.ctx.model.id, "original");
+		assert.deepEqual(harness.activeTools, ["read", "bash", "edit", "write"]);
+		assert.equal(
+			harness.logs.some((entry) => entry.type === "setModel" && entry.key === "prov/executor"),
+			false,
+		);
+	});
+
+	await t.test("Revise collects feedback and stays planning without executing", async () => {
+		const harness = createHarness();
+		harness.revisionFeedback = "Use the current page only and keep headers.";
+		await harness.start("Add CSV export to the orders table.");
+		const { resultPromise, component } = await harness.beginApproval(handoffParams());
+		component.handleInput(harness.pressedKey("up"));
+		assert.match(component.render(60).join("\n"), /→ Revise/);
+		component.handleInput(harness.pressedKey("enter"));
+		const result = await resultPromise;
+		const state = harness.currentState();
+		assert.equal(state.phase, "planning");
+		assert.equal(state.planning.substate, "investigating");
+		assert.equal(state.planning.planRevision, 1);
+		assert.match(state.planning.revisionFeedback, /current page only/);
+		assert.match(result.content[0].text, /NOT approved/);
+		assert.equal(harness.logs.filter((entry) => entry.type === "editor").length, 1);
+		assert.equal(
+			harness.logs.some((entry) => entry.type === "setModel" && entry.key === "prov/executor"),
+			false,
+		);
+		assert.equal(harness.currentState().active, true);
+		assert.ok(harness.activeTools.includes("trio_plan_round"));
+	});
+});
