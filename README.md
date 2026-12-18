@@ -12,7 +12,7 @@ Install from GitHub into Pi's personal package settings:
 pi install git:github.com/dlusson/trio-pi
 ```
 
-Launch Pi in the repository you intend to work on, then run `/trio setup` to choose planner, executor, and reviewer models and `/trio config` to confirm the effective configuration. Start a workflow with `/trio <task>`.
+Launch Pi in the repository you intend to work on. `/trio setup` replaces any existing global `~/.pi/agent/trio.json`, so back that file up first if you have custom settings. Run `/trio setup` to choose planner, executor, and reviewer models, then `/trio config` to confirm the effective configuration. Start a workflow with `/trio <task>`.
 
 Inspect, update, or remove the Git package with:
 
@@ -102,7 +102,7 @@ The same conversation — including code, tool results, plans, and review findin
 
 ### Interview state, compaction, and resume
 
-Planning uses a small substate (`investigating`, `awaiting_answers`, `ready_for_confirmation`) while keeping the top-level phases `idle → planning → executing → reviewing → finalizing`. Trio stores a concise branch-local state entry (`customType: "trio-workflow"`) containing the workflow identity, round, stable question IDs, open questions, settled decisions, plan revision, and the approved handoff snapshot when one is in force. No project-side interview files are created and no full transcript or secrets are logged.
+Planning uses a small substate (`investigating`, `awaiting_answers`, `ready_for_confirmation`) while keeping the top-level phases `idle → planning → executing → reviewing → finalizing`. Trio stores branch-local state entries (`customType: "trio-workflow"`) in Pi's session history containing the workflow identity, round, stable question IDs, open questions, settled decisions, plan revision, revision feedback, and the approved handoff snapshot when one is in force. These entries include the task text and related interview content. Trio creates no separate project-side interview files and does not automatically redact secrets from this state. Task text, questions, decisions, revision feedback, and approved handoffs may contain sensitive content, so do not enter secrets and review Pi's persisted session storage before sharing or backing it up.
 
 - A planning-only state reminder is injected into each subsequent planning model request so open questions, settled decisions, the revision feedback, and the approval rule survive despite the one-time phase introduction. After compaction and session resume, both the short phase introduction and the reminder are restored. Reviewing and finalization never restart the interview.
 - Saved state is validated on load. Legacy planning entries migrate as **unapproved** planning. Legacy non-planning phases, malformed state, missing/malformed approvals, and old executing/reviewing/finalizing sessions are never resumed as execution: Trio pauses them back into unapproved planning and requires fresh confirmation. If state cannot be safely reconstructed, Trio stays idle/fails safe and notices the problem.
