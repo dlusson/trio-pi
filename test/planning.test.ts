@@ -463,3 +463,81 @@ test("T5: complete long approval snapshot is present without truncation", () => 
 	assert.match(content, /Step 120: implement part 120/);
 	assert.equal(text.includes(content), true);
 });
+
+test("Re-review: canonical handoff sanitization preserves multiline text and rejects unsafe destinations", async () => {
+	const { parsePersistedWorkflowState, sanitizeHandoffText, validateApprovedHandoff } = await import("../src/core.ts");
+	const marker = "opaque-review-marker";
+	const rawScope = `CSV \x1b[31mred\x1b[0m and \x1b]8;;https://example.invalid/${marker}\x07label\x1b]8;;\x07
+  indented line
+\tTabbed line`;
+	const snapshot = buildApprovedHandoffSnapshot(
+		workflow(),
+		handoffParams({
+			scope: rawScope,
+			plan: ["First\x1b[32m step\x1b[0m", "Second\x1b]8;;https://example.invalid/${marker}\x07 step\x1b]8;;\x07"],
+			acceptanceCriteria: ["Visible\x1b[31m result\x1b[0m"],
+		}),
+		CONFIG,
+		"snap-safe",
+	);
+	const expectedScope = `CSV red and label
+  indented line
+    Tabbed line`;
+	assert.equal(snapshot.scope, expectedScope);
+	assert.equal(snapshot.scope, sanitizeHandoffText(snapshot.scope));
+	assert.deepEqual(snapshot.steps, ["First step", "Second step"]);
+	assert.deepEqual(snapshot.acceptanceCriteria, ["Visible result"]);
+	const forbidden = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/;
+	assert.equal(forbidden.test(snapshot.scope), false);
+	assert.equal(formatHandoffContent(snapshot).includes(marker), false);
+	assert.equal(formatPlanApprovalText(snapshot).includes(marker), false);
+	assert.equal(formatPlanApprovalText(snapshot).includes(expectedScope), true);
+	const state = workflow({ phase: "executing", approvedHandoff: snapshot });
+	assert.equal(validateApprovedHandoff(state, CONFIG).ok, true);
+	const persisted = parsePersistedWorkflowState({
+		...state,
+		active: true,
+		phase: "executing",
+		planning: state.planning,
+	});
+	assert.deepEqual(persisted?.approvedHandoff, snapshot);
+
+	// Unsafe destination identifiers are rejected rather than stripped/rewritten.
+	assert.throws(
+		() =>
+			mergeTrioConfig(
+				undefined,
+				{
+					planner: { provider: "prov\x1b[31m", model: "planner" },
+					executor: { provider: "prov", model: "executor" },
+					reviewer: { provider: "prov", model: "reviewer" },
+				},
+				"bad config",
+			),
+		/provider.*control|terminal escape/i,
+	);
+	assert.throws(
+		() =>
+			mergeTrioConfig(
+				undefined,
+				{
+					planner: { provider: "prov", model: "planner" },
+					executor: { provider: "prov", model: "executor\nline" },
+					reviewer: { provider: "prov", model: "reviewer" },
+				},
+				"bad config",
+			),
+		/model.*control|terminal escape/i,
+	);
+	const mutatedConfig = {
+		...CONFIG,
+		executor: { ...CONFIG.executor, model: "executor\x1b[31m" },
+	};
+	assert.throws(
+		() => buildApprovedHandoffSnapshot(workflow(), handoffParams(), mutatedConfig, "snap-bad-dest"),
+		/destination model.*control|terminal escape/i,
+	);
+	// A persisted approval carrying control metadata is rejected as malformed.
+	const tampered = { ...state, approvedHandoff: { ...snapshot, scope: `bad \x1b[31m${marker}` } };
+	assert.equal(validateApprovedHandoff(tampered as TrioWorkflowState, CONFIG).ok, false);
+});

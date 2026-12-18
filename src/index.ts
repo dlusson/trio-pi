@@ -14,9 +14,7 @@ import {
 	Input,
 	Key,
 	matchesKey,
-	replaceControlCharacters,
 	Spacer,
-	stripTerminalSequences,
 	Text,
 	truncateToWidth,
 	wrapTextWithAnsi,
@@ -26,6 +24,7 @@ import {
 	PLANNING_TOOLS,
 	TRANSITION_TOOLS,
 	mergeTrioConfig,
+	sanitizeHandoffText,
 	type TrioConfig,
 	type TrioRoleConfig,
 } from "./core.ts";
@@ -283,20 +282,13 @@ export default function trioExtension(pi: ExtensionAPI) {
 		return { kind: "invalid", message: `Unexpected choice: ${choice}` };
 	}
 
-	function sanitizeUntrustedPlanText(text: string): string {
-		return text
-			.split(/\r\n|\r|\n/)
-			.map((line) => replaceControlCharacters(stripTerminalSequences(line)))
-			.join("\n");
-	}
-
 	async function presentPlanApproval(
 		ctx: ExtensionToolContext | ExtensionContext,
 		displayText: string,
 		signal: AbortSignal,
 	): Promise<PlanApprovalResponse> {
 		if (!ctx.hasUI) return { kind: "no_ui" };
-		const safeDisplayText = sanitizeUntrustedPlanText(displayText);
+		const safeDisplayText = sanitizeHandoffText(displayText);
 		if (ctx.mode === "tui") {
 			try {
 				const result = await ctx.ui.custom<PlanApprovalResponse | null>((tui, theme, keybindings, done) => {

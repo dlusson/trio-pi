@@ -185,6 +185,123 @@ export function isTrioControlTool(name: string): boolean {
 	return CONTROL_TOOL_NAMES.has(name);
 }
 
+function hasUnsafeControl(value: string, options: { allowNewline?: boolean } = {}): boolean {
+	for (let index = 0; index < value.length; index++) {
+		const code = value.charCodeAt(index);
+		if (code === 0x0a && options.allowNewline) continue;
+		if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) return true;
+	}
+	return false;
+}
+
+function assertSafeIdentifier(value: string, label: string): string {
+	if (hasUnsafeControl(value)) {
+		throw new Error(`${label} must not contain terminal escape or control characters`);
+	}
+	return value;
+}
+
+function consumeCsiSequence(text: string, start: number): number {
+	let index = start;
+	while (index < text.length) {
+		const code = text.charCodeAt(index);
+		index += 1;
+		if (code >= 0x40 && code <= 0x7e) return index;
+	}
+	return text.length;
+}
+
+function consumeControlString(text: string, start: number): number {
+	let index = start;
+	while (index < text.length) {
+		const code = text.charCodeAt(index);
+		if (code === 0x07) return index + 1;
+		if (code === 0x9c) return index + 1;
+		if (code === 0x1b && text[index + 1] === "\\") return index + 2;
+		index += 1;
+	}
+	return text.length;
+}
+
+/**
+ * Canonical display/handoff text: removes terminal escape/control metadata while keeping
+ * ordinary text, indentation (tabs expand to four spaces) and line breaks. The same function
+ * is used before freezing approved handoffs and again at terminal presentation boundaries.
+ */
+export function sanitizeHandoffText(value: string): string {
+	const normalized = value.replace(/\r\n?/g, "\n");
+	let output = "";
+	let index = 0;
+	while (index < normalized.length) {
+		const code = normalized.codePointAt(index)!;
+		const char = String.fromCodePoint(code);
+		if (code === 0x1b) {
+			const next = normalized[index + 1];
+			if (next === "[") {
+				index = consumeCsiSequence(normalized, index + 2);
+				continue;
+			}
+			if (next === "]" || next === "P" || next === "X" || next === "^" || next === "_") {
+				index = consumeControlString(normalized, index + 2);
+				continue;
+			}
+			let end = index + 1;
+			while (end < normalized.length) {
+				const nextCode = normalized.charCodeAt(end);
+				if (nextCode >= 0x20 && nextCode <= 0x2f) {
+					end += 1;
+					continue;
+				}
+				if (nextCode >= 0x30 && nextCode <= 0x7e) end += 1;
+				break;
+			}
+			index = Math.max(index + 1, end);
+			continue;
+		}
+		if (code === 0x9b) {
+			index = consumeCsiSequence(normalized, index + 1);
+			continue;
+		}
+		if (code === 0x90 || code === 0x98 || code === 0x9d || code === 0x9e || code === 0x9f) {
+			index = consumeControlString(normalized, index + 1);
+			continue;
+		}
+		if (char === "\n") {
+			output += "\n";
+			index += 1;
+			continue;
+		}
+		if (char === "\t") {
+			output += "    ";
+			index += 1;
+			continue;
+		}
+		if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+			index += 1;
+			continue;
+		}
+		output += char;
+		index += char.length;
+	}
+	return output;
+}
+
+function sanitizedNonBlankString(value: unknown, label: string): string {
+	const raw = nonBlankString(value, label);
+	const safe = sanitizeHandoffText(raw);
+	if (safe.trim() === "") throw new Error(`${label} must contain visible text after removing terminal control sequences`);
+	return safe;
+}
+
+function sanitizedStringArray(
+	value: unknown,
+	label: string,
+	options: { allowEmpty?: boolean } = {},
+): string[] {
+	const raw = stringArray(value, label, options);
+	return raw.map((entry, index) => sanitizedNonBlankString(entry, `${label}[${index}]`));
+}
+
 function readRoleConfig(value: unknown, fallback: TrioRoleConfig | undefined, label: string): TrioRoleConfig {
 	if (value !== undefined && !isRecord(value)) throw new Error(`${label} must be an object`);
 	const role = value ?? {};
@@ -199,6 +316,8 @@ function readRoleConfig(value: unknown, fallback: TrioRoleConfig | undefined, la
 	if (typeof model !== "string" || model.trim() === "") {
 		throw new Error(`${label}.model must be a non-empty string`);
 	}
+	assertSafeIdentifier(provider, `${label}.provider`);
+	assertSafeIdentifier(model, `${label}.model`);
 	if (thinkingLevel !== undefined && (typeof thinkingLevel !== "string" || !THINKING_LEVELS.has(thinkingLevel as ThinkingLevel))) {
 		throw new Error(`${label}.thinkingLevel must be one of ${Array.from(THINKING_LEVELS).join(", ")}`);
 	}
@@ -670,6 +789,7 @@ function parsePlanningDestination(value: unknown): PlanDestination | undefined {
 	if (!isRecord(value)) return undefined;
 	if (typeof value.provider !== "string" || value.provider.trim() === "") return undefined;
 	if (typeof value.model !== "string" || value.model.trim() === "") return undefined;
+	if (hasUnsafeControl(value.provider) || hasUnsafeControl(value.model)) return undefined;
 	if (value.thinkingLevel !== undefined && !isThinkingLevel(value.thinkingLevel)) return undefined;
 	return {
 		provider: value.provider,
@@ -685,6 +805,7 @@ function parseApprovedHandoff(value: unknown): ApprovedHandoff | undefined {
 	const planRevision = value.planRevision;
 	if (typeof snapshotId !== "string" || snapshotId.trim() === "") return undefined;
 	if (typeof workflowId !== "string" || workflowId.trim() === "") return undefined;
+	if (hasUnsafeControl(snapshotId) || hasUnsafeControl(workflowId)) return undefined;
 	if (!Number.isInteger(planRevision) || (planRevision as number) < 0) return undefined;
 	const destination = parsePlanningDestination(value.destination);
 	if (!destination) return undefined;
@@ -695,6 +816,7 @@ function parseApprovedHandoff(value: unknown): ApprovedHandoff | undefined {
 	const strings: Record<string, string> = {};
 	for (const [key, raw] of requiredStrings) {
 		if (typeof raw !== "string" || raw.trim() === "") return undefined;
+		if (hasUnsafeControl(raw, { allowNewline: true })) return undefined;
 		strings[key] = raw;
 	}
 	const arrays: Record<'exclusions' | 'constraints' | 'steps' | 'relevantFiles' | 'acceptanceCriteria', string[]> = {
@@ -707,16 +829,36 @@ function parseApprovedHandoff(value: unknown): ApprovedHandoff | undefined {
 	for (const key of Object.keys(arrays) as Array<keyof typeof arrays>) {
 		if (!Array.isArray(value[key])) return undefined;
 		const entries = value[key] as unknown[];
-		if (!entries.every((entry) => typeof entry === "string" && entry.trim() !== "")) return undefined;
+		if (
+			!entries.every(
+				(entry) =>
+					typeof entry === "string" &&
+					entry.trim() !== "" &&
+					!hasUnsafeControl(entry, { allowNewline: true }),
+			)
+		) {
+			return undefined;
+		}
 		arrays[key] = entries as string[];
 	}
 	if (arrays.steps.length === 0 || arrays.acceptanceCriteria.length === 0) return undefined;
 	if (!Array.isArray(value.decisions)) return undefined;
 	const decisions: HandoffDecision[] = [];
 	for (const entry of value.decisions) {
-		if (!isRecord(entry) || typeof entry.decision !== "string" || entry.decision.trim() === "") return undefined;
-		if (entry.questionId !== undefined && typeof entry.questionId !== "string") return undefined;
-		if (entry.title !== undefined && typeof entry.title !== "string") return undefined;
+		if (
+			!isRecord(entry) ||
+			typeof entry.decision !== "string" ||
+			entry.decision.trim() === "" ||
+			hasUnsafeControl(entry.decision, { allowNewline: true })
+		) {
+			return undefined;
+		}
+		if (entry.questionId !== undefined && (typeof entry.questionId !== "string" || hasUnsafeControl(entry.questionId))) {
+			return undefined;
+		}
+		if (entry.title !== undefined && (typeof entry.title !== "string" || hasUnsafeControl(entry.title))) {
+			return undefined;
+		}
 		decisions.push({
 			...(entry.questionId === undefined ? {} : { questionId: entry.questionId }),
 			...(entry.title === undefined ? {} : { title: entry.title }),
@@ -977,12 +1119,12 @@ export function buildApprovedHandoffSnapshot(
 		throw new Error("Plan handoff conflicts with the active Trio workflow.");
 	}
 	nonBlankString(params.task, "task");
-	const scope = nonBlankString(params.scope, "scope");
-	const exclusions = stringArray(params.exclusions, "exclusions", { allowEmpty: true });
-	const constraints = stringArray(params.constraints, "constraints", { allowEmpty: true });
-	const steps = stringArray(params.plan, "plan");
-	const acceptanceCriteria = stringArray(params.acceptanceCriteria, "acceptanceCriteria");
-	const relevantFiles = stringArray(params.relevantFiles, "relevantFiles", { allowEmpty: true });
+	const scope = sanitizedNonBlankString(params.scope, "scope");
+	const exclusions = sanitizedStringArray(params.exclusions, "exclusions", { allowEmpty: true });
+	const constraints = sanitizedStringArray(params.constraints, "constraints", { allowEmpty: true });
+	const steps = sanitizedStringArray(params.plan, "plan");
+	const acceptanceCriteria = sanitizedStringArray(params.acceptanceCriteria, "acceptanceCriteria");
+	const relevantFiles = sanitizedStringArray(params.relevantFiles, "relevantFiles", { allowEmpty: true });
 
 	const planning = state.planning;
 	if (planning.openQuestions.length > 0 || planning.pendingReply) {
@@ -1020,8 +1162,8 @@ export function buildApprovedHandoffSnapshot(
 	}
 
 	const destination: PlanDestination = {
-		provider: config.executor.provider,
-		model: config.executor.model,
+		provider: assertSafeIdentifier(config.executor.provider, "executor destination provider"),
+		model: assertSafeIdentifier(config.executor.model, "executor destination model"),
 		...(config.executor.thinkingLevel === undefined ? {} : { thinkingLevel: config.executor.thinkingLevel }),
 	};
 
@@ -1030,13 +1172,13 @@ export function buildApprovedHandoffSnapshot(
 		workflowId: state.workflowId,
 		planRevision: planning.planRevision,
 		destination,
-		task: state.task,
+		task: sanitizedNonBlankString(state.task, "task"),
 		scope,
 		exclusions,
 		decisions: planning.decisions.map((decision) => ({
 			questionId: decision.id,
-			title: decision.title,
-			decision: decision.decision,
+			title: sanitizedNonBlankString(decision.title, `decision ${decision.id} title`),
+			decision: sanitizedNonBlankString(decision.decision, `decision ${decision.id} decision`),
 		})),
 		constraints,
 		steps,

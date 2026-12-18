@@ -120,6 +120,7 @@ export interface ControllerOptions {
 
 interface PendingApproval {
 	token: number;
+	ownershipEpoch: number;
 	workflowId: string;
 	planRevision: number;
 	session: SessionIdentity;
@@ -132,6 +133,15 @@ interface TransitionToken {
 	epoch: number;
 	label: string;
 	cancelled?: string;
+}
+
+interface TransitionGuard {
+	expectedEpoch: number;
+	workflowId?: string;
+	phase?: TrioPhase;
+	planRevision?: number;
+	session?: SessionIdentity;
+	destination?: PlanDestination;
 }
 
 class TransitionInterruptedError extends Error {
@@ -186,6 +196,13 @@ function controlPhase(toolName: string): TrioPhase | undefined {
 
 function sameSessionIdentity(left: SessionIdentity, right: SessionIdentity): boolean {
 	return left.sessionId === right.sessionId && left.branchLeafId === right.branchLeafId;
+}
+
+function sameSessionOwner(left: SessionIdentity, right: SessionIdentity): boolean {
+	// Pi advances the branch leaf for Trio's own state/model persistence entries. Session ownership
+	// is the stable session id; branch navigation is separately invalidated by session_tree events.
+	if (left.sessionId !== undefined || right.sessionId !== undefined) return left.sessionId === right.sessionId;
+	return left.branchLeafId === right.branchLeafId;
 }
 
 function sameModelReference(left: ModelReference | undefined, right: ModelReference | undefined): boolean {
@@ -535,11 +552,28 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		return tracked;
 	}
 
+	function guardFailure(ctx: C, guard: TransitionGuard): string | undefined {
+		if (ownershipEpoch !== guard.expectedEpoch) return "workflow ownership changed";
+		if (guard.workflowId !== undefined && state?.workflowId !== guard.workflowId) return "workflow identity changed";
+		if (guard.phase !== undefined && state?.phase !== guard.phase) return "workflow phase changed";
+		if (guard.planRevision !== undefined && state?.planning?.planRevision !== guard.planRevision) {
+			return "plan revision changed";
+		}
+		if (guard.session && !sameSessionOwner(host.getSessionIdentity(ctx), guard.session)) return "session changed";
+		if (guard.destination) {
+			const config = host.getConfig();
+			if (!config || !sameDestination(destinationFromConfig(config), guard.destination)) {
+				return "executor destination changed";
+			}
+		}
+		return undefined;
+	}
+
 	async function transitionToState(
 		ctx: C,
 		nextState: TrioWorkflowState,
 		phase: Exclude<TrioPhase, "idle">,
-		expectedEpoch?: number,
+		guard: TransitionGuard,
 		signal?: AbortSignal,
 	): Promise<void> {
 		let signalAborted = signal?.aborted === true;
@@ -554,9 +588,8 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 				if (!previousState) throw new Error("Trio workflow state is unavailable");
 				if (disposed) throw new TransitionInterruptedError("Trio workflow is no longer active");
 				if (signalAborted) throw new TransitionInterruptedError("aborted");
-				if (expectedEpoch !== undefined && ownershipEpoch !== expectedEpoch) {
-					throw new TransitionInterruptedError("workflow ownership changed");
-				}
+				const initialGuardFailure = guardFailure(ctx, guard);
+				if (initialGuardFailure) throw new TransitionInterruptedError(initialGuardFailure);
 				const token = beginTransition(`phase:${phase}`);
 				const previousModel = host.getActiveModel(ctx);
 				const previousThinking = host.getThinkingLevel();
@@ -570,6 +603,8 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 					if (!isTransitionCurrent(token) || signalAborted) {
 						throw new TransitionInterruptedError(token.cancelled ?? "aborted");
 					}
+					const postModelGuardFailure = guardFailure(ctx, guard);
+					if (postModelGuardFailure) throw new TransitionInterruptedError(postModelGuardFailure);
 					if (state !== previousState) {
 						throw new TransitionInterruptedError("workflow state changed during transition");
 					}
@@ -607,14 +642,27 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		}
 	}
 
+	function buildTransitionGuard(ctx: C): TransitionGuard {
+		const config = host.getConfig();
+		return {
+			expectedEpoch: ownershipEpoch,
+			workflowId: state?.workflowId,
+			phase: state?.phase,
+			planRevision: state?.planning?.planRevision,
+			session: host.getSessionIdentity(ctx),
+			...(config ? { destination: destinationFromConfig(config) } : {}),
+		};
+	}
+
 	async function transitionFromTool(
 		ctx: C,
 		nextState: TrioWorkflowState,
 		phase: Exclude<TrioPhase, "idle">,
 		signal: AbortSignal | undefined,
 	): Promise<ToolResultContent | undefined> {
+		const guard = buildTransitionGuard(ctx);
 		try {
-			await transitionToState(ctx, nextState, phase, undefined, signal);
+			await transitionToState(ctx, nextState, phase, guard, signal);
 		} catch (error) {
 			if (signal?.aborted) {
 				await requestWorkflowStop(
@@ -775,45 +823,40 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		}, true);
 	}
 
-	async function approvalStillValid(pending: PendingApproval, token: number, ctx: C): Promise<{ ok: true } | { ok: false; reason: string }> {
+	function checkApprovalStillValid(pending: PendingApproval, token: number, ctx: C): { ok: true } | { ok: false; reason: string } {
 		try {
-			return await checkApprovalStillValid(pending, token, ctx);
-		} catch (error) {
-			return { ok: false, reason: errorText(error) };
-		}
-	}
-
-	async function checkApprovalStillValid(pending: PendingApproval, token: number, ctx: C): Promise<{ ok: true } | { ok: false; reason: string }> {
-		if (disposed) return { ok: false, reason: "Trio was shut down" };
-		if (pendingApproval !== pending || pending.token !== token) {
-			return { ok: false, reason: "The approval request was superseded or cancelled" };
-		}
-		if (!state?.active || state.phase !== "planning" || !state.planning) {
-			return { ok: false, reason: "The workflow is no longer in planning" };
-		}
-		if (
-			state.workflowId !== pending.workflowId ||
-			state.planning.planRevision !== pending.planRevision ||
-			state.planning.substate !== "ready_for_confirmation"
-		) {
-			return { ok: false, reason: "The workflow or plan revision changed" };
-		}
-		const identity = host.getSessionIdentity(ctx);
-		if (!sameSessionIdentity(identity, pending.session)) {
-			return { ok: false, reason: "The session or branch changed" };
-		}
-		const config = host.getConfig();
-		if (!config) return { ok: false, reason: "Trio configuration is unavailable" };
-		const destination = destinationFromConfig(config);
-		if (!sameDestination(destination, pending.snapshot.destination)) {
-			return { ok: false, reason: "The executor destination changed" };
-		}
-		try {
+			if (disposed) return { ok: false, reason: "Trio was shut down" };
+			if (pendingApproval !== pending || pending.token !== token) {
+				return { ok: false, reason: "The approval request was superseded or cancelled" };
+			}
+			if (pending.ownershipEpoch !== ownershipEpoch) {
+				return { ok: false, reason: "The workflow ownership changed" };
+			}
+			if (!state?.active || state.phase !== "planning" || !state.planning) {
+				return { ok: false, reason: "The workflow is no longer in planning" };
+			}
+			if (
+				state.workflowId !== pending.workflowId ||
+				state.planning.planRevision !== pending.planRevision ||
+				state.planning.substate !== "ready_for_confirmation"
+			) {
+				return { ok: false, reason: "The workflow or plan revision changed" };
+			}
+			const identity = host.getSessionIdentity(ctx);
+			if (!sameSessionOwner(identity, pending.session)) {
+				return { ok: false, reason: "The session changed" };
+			}
+			const config = host.getConfig();
+			if (!config) return { ok: false, reason: "Trio configuration is unavailable" };
+			const destination = destinationFromConfig(config);
+			if (!sameDestination(destination, pending.snapshot.destination)) {
+				return { ok: false, reason: "The executor destination changed" };
+			}
 			resolveRole(ctx, config.executor);
+			return { ok: true };
 		} catch (error) {
 			return { ok: false, reason: errorText(error) };
 		}
-		return { ok: true };
 	}
 
 	async function startWorkflow(task: string, ctx: C): Promise<boolean> {
@@ -1023,6 +1066,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		const abortController = new AbortController();
 		const pending: PendingApproval = {
 			token,
+			ownershipEpoch,
 			workflowId: current.workflowId!,
 			planRevision: planning.planRevision,
 			session: host.getSessionIdentity(ctx),
@@ -1177,7 +1221,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 			);
 		}
 
-		const validity = await approvalStillValid(pending, token, ctx);
+		const validity = checkApprovalStillValid(pending, token, ctx);
 		if (!validity.ok) {
 			if (pendingApproval?.token === token) {
 				invalidatePendingApproval("approval stale");
@@ -1202,7 +1246,15 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 			return staleApprovalResult("The executor destination changed; fresh approval is required and no execution started.");
 		}
 
-		// Consume the dialog token; execution is still protected by a separate transition ownership token.
+		// Consume the dialog token; execution is still protected by the pending ownership generation guard.
+		const transitionGuard: TransitionGuard = {
+			expectedEpoch: pending.ownershipEpoch,
+			workflowId: pending.workflowId,
+			phase: "planning",
+			planRevision: pending.planRevision,
+			session: pending.session,
+			destination: destinationFromConfig(requireConfig()),
+		};
 		pendingApproval = undefined;
 		approvalSequence += 1;
 		const currentState = state!;
@@ -1215,7 +1267,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 			approvedHandoff: cloneJson(snapshot),
 			planning: { ...nextPlanning, substate: "investigating", pendingReply: false, replyReceived: false },
 		};
-		const transitionEpoch = ownershipEpoch;
+		const transitionEpoch = transitionGuard.expectedEpoch;
 		let abortStopPromise: Promise<void> | undefined;
 		const onTransitionAbort = () => {
 			if (abortStopPromise) return;
@@ -1231,7 +1283,7 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 			else signal.addEventListener("abort", onTransitionAbort, { once: true });
 		}
 		try {
-			await transitionToState(ctx, nextState, "executing", transitionEpoch);
+			await transitionToState(ctx, nextState, "executing", transitionGuard);
 			if (signal?.aborted || abortStopPromise) {
 				if (!abortStopPromise) onTransitionAbort();
 				await abortStopPromise;

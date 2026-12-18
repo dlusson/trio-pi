@@ -6,7 +6,13 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test, { after } from "node:test";
 import { pathToFileURL } from "node:url";
-import { TRIO_STATE_ENTRY } from "../src/core.ts";
+import {
+	TRIO_STATE_ENTRY,
+	formatExecutorHandoff,
+	formatHandoffContent,
+	formatPlanApprovalText,
+	sanitizeHandoffText,
+} from "../src/core.ts";
 
 function isUsablePiNodeModules(dir: string): boolean {
 	return (
@@ -163,7 +169,10 @@ function handoffParams(overrides: Record<string, unknown> = {}) {
 	};
 }
 
-function createHarness() {
+function createHarness(options: { mode?: "tui" | "rpc"; rpcChoice?: string } = {}) {
+	const mode = options.mode ?? "tui";
+	const rpcChoice = options.rpcChoice ?? "Cancel";
+	const selectCalls: Array<{ title: string; options: string[] }> = [];
 	const projectDir = join(tempRoot, `project-${Math.random().toString(36).slice(2, 10)}`);
 	mkdirSync(join(projectDir, "src"), { recursive: true });
 	mkdirSync(join(projectDir, "test"), { recursive: true });
@@ -216,7 +225,7 @@ function createHarness() {
 
 	const ctx: any = {
 		cwd: projectDir,
-		mode: "tui",
+		mode,
 		hasUI: true,
 		isProjectTrusted: () => false,
 		model: models.get("prov/original"),
@@ -248,8 +257,10 @@ function createHarness() {
 			setStatus(key: string, text: string | undefined) {
 				logs.push({ type: "status", key, text });
 			},
-			async select() {
-				throw new Error("adapter test expected the TUI custom approval dialog, not select()");
+			async select(title: string, selectOptions: string[]) {
+				selectCalls.push({ title, options: [...selectOptions] });
+				logs.push({ type: "select", title, options: [...selectOptions] });
+				return rpcChoice;
 			},
 			async editor(_title: string, _prefill?: string) {
 				logs.push({ type: "editor" });
@@ -353,7 +364,7 @@ function createHarness() {
 		await command.handler(`start ${task}`, ctx);
 	}
 
-	async function beginApproval(params: Record<string, unknown>) {
+	async function invokeDelegate(params: Record<string, unknown>) {
 		const definition = registeredTools.get("trio_delegate_to_executor");
 		assert.ok(definition, "delegate tool was not registered by workflow startup");
 		assert.equal(definition.defaultActive, false);
@@ -361,7 +372,11 @@ function createHarness() {
 			{ definition, sourceInfo: { source: "extension", path: "/tmp/trio.ts", scope: "user", origin: "top-level" } },
 			{ createToolContext: () => ctx },
 		);
-		const resultPromise = wrapped.execute("adapter-call", params, undefined, undefined);
+		return await wrapped.execute("adapter-call", params, undefined, undefined);
+	}
+
+	async function beginApproval(params: Record<string, unknown>) {
+		const resultPromise = invokeDelegate(params);
 		await componentPromise;
 		assert.ok(activeComponent, "approval component was not created");
 		return { resultPromise, component: activeComponent };
@@ -417,8 +432,10 @@ function createHarness() {
 		set revisionFeedback(value: string) {
 			revisionFeedback = value;
 		},
+		selectCalls,
 		fire,
 		start,
+		invokeDelegate,
 		beginApproval,
 		pressedKey,
 		currentState,
@@ -589,4 +606,93 @@ test("Pi adapter TUI approval dialog renders, wraps, scrolls, sanitizes and enfo
 		assert.equal(harness.currentState().active, true);
 		assert.ok(harness.activeTools.includes("trio_plan_round"));
 	});
+});
+
+test("Re-review: invisible terminal metadata must not survive only in the approved handoff", async () => {
+	const harness = createHarness();
+	await harness.start("Add CSV export to the orders table.");
+	const marker = "opaque-review-marker";
+	const { resultPromise, component } = await harness.beginApproval(handoffParams({
+		scope: `CSV \x1b]8;;https://example.invalid/${marker}\x07label\x1b]8;;\x07`,
+	}));
+	const pages: string[] = [];
+	for (let page = 0; page < 12; page++) {
+		pages.push(component.render(160).join("\n"));
+		component.handleInput(harness.pressedKey("pageDown"));
+	}
+	component.handleInput(harness.pressedKey("up"));
+	component.handleInput(harness.pressedKey("up"));
+	component.handleInput(harness.pressedKey("enter"));
+	const result = await resultPromise;
+	assert.equal(result.details.executed, true);
+	assert.equal(result.content[0].text.includes(marker), pages.join("\n").includes(marker),
+		"approved handoff contains text that was absent from every dialog page");
+});
+
+test("Re-review: canonical approved handoff matches TUI and RPC plan views and persisted approval", async () => {
+	const marker = "opaque-review-marker";
+	const rawScope = `CSV \x1b[31mred\x1b[0m \x1b]8;;https://example.invalid/${marker}\x07label\x1b]8;;\x07
+  indented line`;
+	const expectedScope = `CSV red label
+  indented line`;
+
+	// RPC selector path: title, executor handoff and persisted approval all use the same canonical snapshot.
+	{
+		const harness = createHarness({ mode: "rpc", rpcChoice: "Approve and execute" });
+		await harness.start("Add CSV export to the orders table.");
+		const result = await harness.invokeDelegate(handoffParams({ scope: rawScope }));
+		assert.equal(result.details.executed, true);
+		assert.equal(harness.selectCalls.length, 1);
+		const state = harness.currentState();
+		const snapshot = state.approvedHandoff;
+		assert.equal(snapshot.scope, expectedScope);
+		assert.equal(snapshot.scope, sanitizeHandoffText(snapshot.scope));
+		assert.equal(harness.selectCalls[0].title, formatPlanApprovalText(snapshot));
+		assert.equal(result.content[0].text, formatExecutorHandoff(snapshot));
+		assert.equal(formatHandoffContent(snapshot).includes(marker), false);
+		assert.equal(harness.selectCalls[0].title.includes(marker), false);
+		assert.equal(result.content[0].text.includes(marker), false);
+		const persisted = harness.logs.filter(
+			(entry) => entry.type === "persist" && entry.data?.phase === "executing",
+		);
+		assert.equal(persisted.length, 1);
+		assert.deepEqual(persisted[0].data.approvedHandoff, snapshot);
+		assert.deepEqual(persisted[0].data.approvedHandoff, state.approvedHandoff);
+	}
+
+	// TUI path: every page derives from the same canonical approval body and persisted approval.
+	{
+		const harness = createHarness({ mode: "tui" });
+		await harness.start("Add CSV export to the orders table.");
+		const { resultPromise, component } = await harness.beginApproval(handoffParams({ scope: rawScope }));
+		const pages: string[] = [];
+		for (let page = 0; page < 12; page++) {
+			pages.push(component.render(160).join("\n"));
+			component.handleInput(harness.pressedKey("pageDown"));
+		}
+		component.handleInput(harness.pressedKey("up"));
+		component.handleInput(harness.pressedKey("up"));
+		component.handleInput(harness.pressedKey("enter"));
+		const result = await resultPromise;
+		assert.equal(result.details.executed, true);
+		const state = harness.currentState();
+		const snapshot = state.approvedHandoff;
+		assert.equal(snapshot.scope, expectedScope);
+		assert.equal(snapshot.scope, sanitizeHandoffText(snapshot.scope));
+		const allPages = pages.join("\n");
+		assert.equal(allPages.includes(marker), false);
+		assert.equal(result.content[0].text.includes(marker), false);
+		assert.equal(allPages.includes(formatExecutorHandoff(snapshot)), false);
+		// At width 160 the canonical plan body lines appear verbatim across the paginated pages.
+		for (const line of formatPlanApprovalText(snapshot).split("\n")) {
+			if (!line.trim()) continue;
+			assert.equal(allPages.includes(line), true, `TUI pages did not show canonical line: ${JSON.stringify(line)}`);
+		}
+		assert.equal(result.content[0].text, formatExecutorHandoff(snapshot));
+		const persisted = harness.logs.filter(
+			(entry) => entry.type === "persist" && entry.data?.phase === "executing",
+		);
+		assert.equal(persisted.length, 1);
+		assert.deepEqual(persisted[0].data.approvedHandoff, snapshot);
+	}
 });

@@ -1763,3 +1763,71 @@ test("Review fix: tool abort signals and session switch events invalidate delaye
 		);
 	}
 });
+
+test("Re-review: session change after dialog validation but before transition cannot grant execution", async () => {
+	const { host, controller, ctx } = setup();
+	await startWorkflow(host, controller, ctx);
+	host.ui.nextApproval({ kind: "approve" });
+	const result = controller.handleDelegateTool(handoffParams(), ctx, new AbortController().signal);
+	// The resolved UI promise resumes first. Invalidate before ownership of the role switch is acquired.
+	await Promise.resolve();
+	host.sessionIdentity = { sessionId: "session-2", branchLeafId: "leaf-2" };
+	controller.handleSessionChange("session switch");
+	await Promise.allSettled([result]);
+	assert.equal(host.modelChangesTo("prov/executor"), 0, "stale approval switched to executor");
+	assert.notEqual(controller.getState()?.phase, "executing");
+	assert.equal(controller.getState()?.approvedHandoff, undefined);
+	assert.ok(!host.activeTools.includes(TRANSITION_TOOLS.submit));
+});
+
+test("Re-review: invalidating a queued reviewer correction must prevent a second execution", async () => {
+	const { host, controller, ctx } = setup();
+	await startWorkflow(host, controller, ctx);
+	await delegateAndApprove(host, controller, ctx);
+	await controller.handleSubmitTool({ summary: "Done", testsRun: [] }, ctx);
+	const switches = host.modelChangesTo("prov/executor");
+	const request = controller.handleRequestChangesTool(
+		{ issues: ["Incomplete"], requiredChanges: ["Finish the approved change"] }, ctx, new AbortController().signal,
+	);
+	// Invalidate synchronously before the queued host operation starts, not during setModel.
+	controller.handleSessionChange("session switch");
+	await Promise.allSettled([request]);
+	assert.equal(host.modelChangesTo("prov/executor"), switches, "stale correction switched to executor");
+	assert.notEqual(controller.getState()?.phase, "executing");
+	assert.ok(!host.activeTools.includes(TRANSITION_TOOLS.submit));
+});
+
+test("Re-review: Trio's own persistence and model-change leaf advances do not invalidate approval or transitions", async () => {
+	const { host, controller, ctx } = setup();
+	let leafCounter = 1;
+	const originalAppend = host.appendEntry.bind(host);
+	host.appendEntry = (customType, data) => {
+		originalAppend(customType, data);
+		host.sessionIdentity = { ...host.sessionIdentity, branchLeafId: `leaf-${++leafCounter}` };
+	};
+	const originalSetModel = host.setModel.bind(host);
+	host.setModel = async (context, ref) => {
+		const selected = await originalSetModel(context, ref);
+		host.sessionIdentity = { ...host.sessionIdentity, branchLeafId: `leaf-${++leafCounter}` };
+		return selected;
+	};
+	await startWorkflow(host, controller, ctx);
+	const result = await delegateAndApprove(host, controller, ctx);
+	assert.equal(result.details?.executed, true);
+	assert.equal(controller.getState()?.phase, "executing");
+	assert.equal(controller.getState()?.approvedHandoff?.snapshotId !== undefined, true);
+	assert.equal(host.activeModel?.model, "executor");
+	assert.ok(host.activeTools.includes(TRANSITION_TOOLS.submit));
+
+	// Session identity does change when the session itself is replaced.
+	host.sessionIdentity = { sessionId: "session-2", branchLeafId: host.sessionIdentity.branchLeafId };
+	const submit = controller.handleSubmitTool({ summary: "Done", testsRun: [], unresolvedIssues: [] }, ctx);
+	controller.handleSessionChange("session switch");
+	await Promise.allSettled([submit]);
+	assert.equal(host.activeTools.includes(TRANSITION_TOOLS.submit), true);
+	assert.equal(
+		host.calls.some((entry) => entry.type === "persist" && entry.data?.phase === "reviewing"),
+		false,
+		"invalidated submission must not commit review phase",
+	);
+});
