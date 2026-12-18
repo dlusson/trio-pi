@@ -36,6 +36,8 @@ If an answer changes — for example, “actually use the current page only” �
 - **Cancel**, Escape, `/trio stop`, an abort, a UI error, an invalid/empty response, or a missing interactive UI never execute. Trio stops the workflow, aborts the current run before restoring permissions, and reports why. There are no automatic retry loops.
 - Pending approval callbacks are invalidated on stop, model change, branch/session change, revision, and reload. A late or duplicate approval response is stale and cannot execute or cross sessions.
 - Human plan approval is separate from `trio_approve`, which is the reviewer’s verdict on completed work. Reviewer-requested corrections can return to execution only if the workflow has a valid approved snapshot; `newScope: true` returns to planning and clears the approval.
+- **Scope classification limitation:** Trio cannot infer from reviewer prose whether required changes alter scope. The reviewer tool defaults `newScope` to `false`, so corrections with `newScope` omitted (or `false`) are treated as routine under the existing approved snapshot; only `newScope: true` returns to planning for fresh human approval. Reviewers and prompts must classify scope changes explicitly. If you require fresh human approval for every reviewer-requested change, stop/restart the workflow or review the diff before allowing continued execution; do not rely on model wording to enforce scope.
+- **Model drift safety:** Trio distinguishes its own role switches from external model changes. If the active model does not match the role expected for the current phase (and, during execution, the approved executor destination), or if the configured destination changes, the workflow stops before another request or tool call, invalidates approval, aborts the run, and restores the previous state. The reviewer is compared against the reviewer role, not the executor. Pending role transitions use an ownership token and serialized host mutations, so a delayed switch cannot resurrect a stopped, aborted, or replaced workflow.
 
 ### Review-round cap
 
@@ -52,7 +54,7 @@ The default is **uncapped** when `maxReviewRounds` is omitted. An explicit value
 /trio stop            Abort and restore previous model, thinking level, tools, and status
 ```
 
-`/trio setup` saves the selected three role models to `~/.pi/agent/trio.json` and **replaces** any existing global `trio.json`; back that file up first if you have custom settings. Roles accept optional `thinkingLevel` and `systemPrompt` fields. The optional top-level `maxReviewRounds` field must be an integer between `0` and `20`.
+`/trio setup` saves the selected three role models to `~/.pi/agent/trio.json` and **replaces** any existing global `trio.json`; back that file up first if you have custom settings. Roles accept optional `thinkingLevel` (Pi 1.10 includes `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`) and `systemPrompt` fields. The optional top-level `maxReviewRounds` field must be an integer between `0` and `20`.
 
 A complete global configuration provides a provider and model for all three roles. A project-local `.pi/trio.json` can override models, thinking levels, role prompts, or the review cap, but **only when the project is trusted** (`ctx.isProjectTrusted()`); untrusted project configuration is ignored. Preserve and review project trust decisions before starting a workflow in an untrusted checkout.
 
@@ -114,7 +116,9 @@ Pi loads local packages in place, so later edits to the checkout affect subseque
 
 No authorized live model environment or credentials were available while preparing this branch, so the two model-quality walkthroughs were **not run**. Mocked automated tests are not live results. Exact manual steps for an isolated disposable fixture, including the ambiguous CSV example with a changed answer and a fully specified task, are in [docs/manual-verification.md](docs/manual-verification.md).
 
-Automated verification uses Node `22.24.0` and Pi `1.10.0`; run `npm test` from the checkout. The suites use pure policy/state tests plus mocked Pi orchestration tests with fake UI, fake session state, and call logs for model/tool changes, persistence, notifications, and delegation. No live credentials are required.
+Automated verification uses Node `22.24.0` and Pi `1.10.0`; run `npm test` from the checkout. The suites use pure policy/state tests, mocked Pi orchestration tests (fake UI, fake session state, and call logs for model/tool changes, persistence, notifications, and delegation), and adapter-level approval tests that import the real extension registration, invoke handlers through Pi’s `wrapRegisteredTool`, and render/drive the actual TUI approval component with the installed real Pi TUI library. Adapter tests locate installed Pi host packages (or `PI_NODE_MODULES`); no live credentials are required.
+
+A production type-check step is available as `npm run typecheck` (or directly: `tsc --noEmit --strict --skipLibCheck --allowImportingTsExtensions --module NodeNext --target es2022 --types node src/*.ts`) using TypeScript 5.6.3 with Pi host packages and Node types resolvable in the development environment.
 
 ## Credits and license
 
