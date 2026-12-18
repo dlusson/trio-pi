@@ -541,3 +541,24 @@ test("Re-review: canonical handoff sanitization preserves multiline text and rej
 	const tampered = { ...state, approvedHandoff: { ...snapshot, scope: `bad \x1b[31m${marker}` } };
 	assert.equal(validateApprovedHandoff(tampered as TrioWorkflowState, CONFIG).ok, false);
 });
+
+test("Approval: multiline question titles survive handoff validation and persistence", () => {
+	const round = applyQuestionRound(createPlanningState(), [
+		{ id: "Q1", title: "Rows\r\nfor CSV", question: "Export all rows?", recommendation: "Yes" },
+	]);
+	const planning = applyQuestionResolve(markUserReplyReceived(round), [
+		{ questionId: "Q1", status: "answered", decision: "All rows" },
+	]);
+	const snapshot = buildApprovedHandoffSnapshot(
+		workflow({ planning }),
+		handoffParams({ decisions: [{ questionId: "Q1", decision: "All rows" }] }),
+		CONFIG,
+		"multiline-title",
+	);
+	const executing = workflow({ planning, phase: "executing", approvedHandoff: snapshot });
+	assert.equal(snapshot.decisions[0].title, "Rows\nfor CSV");
+	assert.equal(validateApprovedHandoff(executing, CONFIG).ok, true);
+	assert.deepEqual(parsePersistedWorkflowState(executing)?.approvedHandoff, snapshot);
+	const unsafe = { ...snapshot, decisions: [{ ...snapshot.decisions[0], title: "Rows\x07" }] };
+	assert.equal(validateApprovedHandoff({ ...executing, approvedHandoff: unsafe }, CONFIG).ok, false);
+});

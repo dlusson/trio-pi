@@ -856,7 +856,7 @@ function parseApprovedHandoff(value: unknown): ApprovedHandoff | undefined {
 		if (entry.questionId !== undefined && (typeof entry.questionId !== "string" || hasUnsafeControl(entry.questionId))) {
 			return undefined;
 		}
-		if (entry.title !== undefined && (typeof entry.title !== "string" || hasUnsafeControl(entry.title))) {
+		if (entry.title !== undefined && (typeof entry.title !== "string" || hasUnsafeControl(entry.title, { allowNewline: true }))) {
 			return undefined;
 		}
 		decisions.push({
