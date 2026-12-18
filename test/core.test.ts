@@ -111,8 +111,8 @@ test("keeps transition tools inactive while Trio is idle", () => {
 
 test("activates only phase-appropriate transition tools", () => {
 	const planning = getToolsForPhase("planning", ACTIVE_STATE.original.tools, ALL_TOOLS);
-	assert.equal(planning.includes("edit"), false);
-	assert.equal(planning.includes("write"), false);
+	assert.equal(planning.includes("edit"), true);
+	assert.equal(planning.includes("write"), true);
 	assert.equal(planning.includes(TRANSITION_TOOLS.delegate), true);
 	assert.equal(planning.includes(TRANSITION_TOOLS.submit), false);
 
@@ -123,8 +123,8 @@ test("activates only phase-appropriate transition tools", () => {
 	assert.equal(executing.includes(TRANSITION_TOOLS.delegate), false);
 
 	const reviewing = getToolsForPhase("reviewing", ACTIVE_STATE.original.tools, ALL_TOOLS);
-	assert.equal(reviewing.includes("edit"), false);
-	assert.equal(reviewing.includes("write"), false);
+	assert.equal(reviewing.includes("edit"), true);
+	assert.equal(reviewing.includes("write"), true);
 	assert.equal(reviewing.includes(TRANSITION_TOOLS.revise), true);
 	assert.equal(reviewing.includes(TRANSITION_TOOLS.approve), true);
 	assert.equal(reviewing.includes(TRANSITION_TOOLS.submit), false);

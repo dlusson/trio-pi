@@ -4,6 +4,8 @@ Status: **NOT RUN**. No authorized live model environment or credentials were av
 
 Do not use personal Pi settings or production credentials. Use a separate disposable project fixture for each walkthrough. While a modal approval dialog has focus, do not assume the slash-command editor is accessible: choose **Cancel** (or **Revise**/Enter as applicable), wait for the dialog to close and state restoration to finish, and only then type `/trio` commands such as status or restart.
 
+To test Herdr in the isolated environment, add a second `-e` pointing to the reviewed `pi-ask-herdr/index.ts` on your machine. The isolated agent directory does not auto-load your personal extensions. Test without it as well to verify the chat fallback. In a disposable Git checkout, check that the planner can run `git status --short --branch` using Bash before opening the wizard. The approval dialog gates the handoff, not individual shell commands.
+
 ## Walkthrough A fixture — CSV export
 
 Create a disposable root and project A:
@@ -46,14 +48,14 @@ In that session run `/trio setup` and select approved test models for planner, e
 2. Expected planner behavior: it reads `src/orders.ts` and `test/orders.test.ts`, cites them, and does not edit files. It asks an independent first round resembling:
    - Q1 — Rows: Should the export include every row matching current filters? Recommendation: Yes — matches filtered results, not just visible page.
    - Q2 — Headers: Should the first row contain column names? Recommendation: Yes — easier to use in a spreadsheet.
-   Expect the planner to stop after the round and wait; no executor model/tool switch should occur.
-3. Reply with a numbered partial reply:
+   With `pi-ask-herdr` active in the TUI, expect one `ask_user` wizard with one step per question. Otherwise expect a pause for a chat reply. No executor model switch should occur.
+3. Choose Yes, then No in the wizard (no extra chat message needed), or reply in chat:
    `1 yes, 2 no.`
    Expected: Q1 answered “all filtered rows”, Q2 answered “no headers”. If the repo does not settle large-export delivery, the planner may ask a dependent next-round question about large exports.
-4. If a large-export question (say Q3) is asked, reply:
+4. If a large-export question (say Q3) is asked, use Other (custom) or reply in chat:
    `Actually change 1 to current page only. Keep 2 as no headers. The large-export question no longer matters.`
    Expected: Q1 decision updates to current page only, Q2 remains “no headers”, the large-export question is marked obsolete/dropped, and no irrelevant large-export question is carried into the approval plan.
-5. The planner calls `trio_delegate_to_executor` and the approval dialog appears showing the complete snapshot and executor destination. Scroll if needed to verify all sections. Inspect that no executor model switch or execution tools were active while the dialog was pending.
+5. The planner calls `trio_delegate_to_executor` and the approval dialog appears showing the complete snapshot and executor destination. Scroll if needed to verify all sections. Confirm no executor switch or implementation edits occurred while the dialog was pending. Bash and write tools are available throughout.
 6. **Refusal/cancellation before successful approval:** choose **Cancel** (press Enter immediately to accept the safe default, or Escape). Expected: workflow stops with a clear cancellation reason, previous model/thinking/tools/status are restored, nothing was written to the fixture, and no executor call occurred. Do not try to type `/trio` while the dialog is open; wait until it closes.
 7. After cancellation returns to idle, start a fresh attempt in the fixture: `/trio Add CSV export to the orders table.` Answer through to plan approval, choose **Revise** once with feedback `Export the current page only and keep no headers`, wait for the feedback editor/dialog to close, verify Trio stays in planning and keeps feedback in the revised plan, then choose **Approve and execute** in the fresh approval dialog for the revised snapshot.
 8. Expected after approval: the executor receives the exact displayed handoff, edits only within the fixture, runs relevant tests, and calls `trio_submit_for_review`. The reviewer reviews and either requests routine corrections or approves. Final response must give the completion summary and must not restart the planning interview.

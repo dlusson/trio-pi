@@ -354,18 +354,19 @@ test("T1: restricted tools expose exact sets, block direct prohibited calls, and
 	assert.equal(controller.handleToolCall({ toolName: "bash", toolCallId: "idle-2" }, ctx), undefined);
 });
 
-test("T1: planning excludes an unverified read override and execution never auto-adds standard tools", async () => {
+test("T1: planning inherits an active read override and execution never auto-adds standard tools", async () => {
 	const { host, controller, ctx } = setup({ originalTools: ["read"] });
 	host.allTools = host.allTools.map((tool) =>
 		tool.name === "read" ? { ...tool, sourceInfo: { source: "extension", path: "/tmp/override-read.ts" } } : tool,
 	);
 	await startWorkflow(host, controller, ctx);
 	assert.deepEqual(host.activeTools, [
+		"read",
 		PLANNING_TOOLS.round,
 		PLANNING_TOOLS.resolve,
 		TRANSITION_TOOLS.delegate,
 	]);
-	assert.equal(controller.handleToolCall({ toolName: "read", toolCallId: "r" }, ctx)?.block, true);
+	assert.equal(controller.handleToolCall({ toolName: "read", toolCallId: "r" }, ctx), undefined);
 	// Execution keeps only the originally active read tool plus its control; never adds bash/edit/write.
 	await delegateAndApprove(host, controller, ctx);
 	assert.deepEqual(host.activeTools, ["read", TRANSITION_TOOLS.submit]);
@@ -527,7 +528,7 @@ test("T3/T5: precise task skips interview; before UI resolves zero execution eff
 	assert.equal(host.modelChangesTo("prov/executor"), 0);
 	assert.equal(host.activeModel?.model, "planner");
 	assert.deepEqual(host.activeTools, [
-		"read",
+		"read", "bash", "edit", "write",
 		PLANNING_TOOLS.round,
 		PLANNING_TOOLS.resolve,
 		TRANSITION_TOOLS.delegate,
@@ -964,7 +965,7 @@ test("T8: compaction reminders, valid resume, legacy/malformed entries and stric
 		assert.equal(state.planning?.replyReceived, false);
 		assert.deepEqual(state.original.tools, ["read", "bash"]);
 		assert.deepEqual(resumed.host.activeTools, [
-			"read",
+			"read", "bash",
 			PLANNING_TOOLS.round,
 			PLANNING_TOOLS.resolve,
 			TRANSITION_TOOLS.delegate,
@@ -1015,7 +1016,7 @@ test("T8: compaction reminders, valid resume, legacy/malformed entries and stric
 		assert.equal(legacyHost.controller.getState()?.phase, "planning");
 		assert.equal(legacyHost.controller.getState()?.approvedHandoff, undefined);
 		assert.deepEqual(legacyHost.host.activeTools, [
-			"read",
+			"read", "edit",
 			PLANNING_TOOLS.round,
 			PLANNING_TOOLS.resolve,
 			TRANSITION_TOOLS.delegate,
@@ -1054,13 +1055,13 @@ test("T9: reviewer changes require approval, new scope returns to planning, cap 
 		assert.equal(controller.getState()?.phase, "reviewing");
 		assert.equal(host.activeModel?.model, "reviewer");
 		assert.deepEqual(host.activeTools, [
-			"read",
+			"read", "bash", "edit", "write",
 			TRANSITION_TOOLS.revise,
 			TRANSITION_TOOLS.approve,
 		]);
 		assert.equal(host.activeTools.includes(TRANSITION_TOOLS.delegate), false);
 		assert.equal(controller.handleToolCall({ toolName: TRANSITION_TOOLS.delegate, toolCallId: "rev-del" }, ctx)?.block, true);
-		assert.equal(controller.handleToolCall({ toolName: "edit", toolCallId: "rev-edit" }, ctx)?.block, true);
+		assert.equal(controller.handleToolCall({ toolName: "edit", toolCallId: "rev-edit" }, ctx), undefined);
 		assert.equal(controller.handleToolCall({ toolName: TRANSITION_TOOLS.revise, toolCallId: "rev-rev" }, ctx), undefined);
 		const approvalsBefore = host.ui.presentCalls.length;
 		const revised = await controller.handleRequestChangesTool(
@@ -1165,9 +1166,9 @@ test("T9: reviewer changes require approval, new scope returns to planning, cap 
 		);
 		assert.equal(controller.getState()?.phase, "finalizing");
 		assert.equal(host.activeModel?.model, "planner");
-		assert.deepEqual(host.activeTools, ["read"]);
+		assert.deepEqual(host.activeTools, ["read", "bash", "edit", "write"]);
 		assert.equal(controller.handleToolCall({ toolName: TRANSITION_TOOLS.approve, toolCallId: "fin-approve" }, ctx)?.block, true);
-		assert.equal(controller.handleToolCall({ toolName: "write", toolCallId: "fin-write" }, ctx)?.block, true);
+		assert.equal(controller.handleToolCall({ toolName: "write", toolCallId: "fin-write" }, ctx), undefined);
 		assert.match(approved.content[0].text, /final response/i);
 		assert.doesNotMatch(approved.content[0].text, /Investigate first|trio_plan_round/);
 		const context = controller.handleContext([])!;
@@ -1213,7 +1214,7 @@ test("T10: model switch failures restore state without misleading status or leak
 		assert.equal(state.approvedHandoff, undefined);
 		assert.equal(host.activeModel?.model, "planner");
 		assert.deepEqual(host.activeTools, [
-			"read",
+			"read", "bash", "edit", "write",
 			PLANNING_TOOLS.round,
 			PLANNING_TOOLS.resolve,
 			TRANSITION_TOOLS.delegate,
@@ -1830,4 +1831,25 @@ test("Re-review: Trio's own persistence and model-change leaf advances do not in
 		false,
 		"invalidated submission must not commit review phase",
 	);
+});
+
+test("Inherited Pi tools work in planning; stale wizard replies cannot revive a stopped workflow", async () => {
+	const { host, controller, ctx } = setup();
+	await startWorkflow(host, controller, ctx);
+	assert.equal(controller.handleToolCall({ toolName: "bash", toolCallId: "git" }, ctx), undefined);
+	// Only Pi's nested dispatch can reach a tool with deferred exposure.
+	host.allTools.push(extensionTool("deferred_search", { exposure: "deferred" }));
+	const search = { toolName: "deferred_search", toolCallId: "search/1" };
+	assert.equal(controller.handleToolCall(search, ctx)?.block, true);
+	assert.equal(controller.handleToolCall({ ...search, parentToolCallId: "search" }, ctx), undefined);
+	assert.equal(controller.handleToolCall({ ...search, toolName: "custom_tool", parentToolCallId: "search" }, ctx)?.block, true);
+	const answer = Promise.withResolvers<string[]>();
+	const pending = controller.handlePlanRoundTool({ questions: [
+		{ id: "Q1", title: "Rows", question: "Export all rows?", recommendation: "Yes" },
+	] }, ctx, () => answer.promise);
+	await controller.stopWorkflow(ctx);
+	answer.resolve(["Yes"]);
+	assert.equal((await pending).terminate, true);
+	assert.equal(controller.getState()?.phase, "idle");
+	assert.equal(host.lastPersistedState()?.planning?.replyReceived, false);
 });

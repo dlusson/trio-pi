@@ -364,15 +364,19 @@ function createHarness(options: { mode?: "tui" | "rpc"; rpcChoice?: string } = {
 		await command.handler(`start ${task}`, ctx);
 	}
 
-	async function invokeDelegate(params: Record<string, unknown>) {
-		const definition = registeredTools.get("trio_delegate_to_executor");
-		assert.ok(definition, "delegate tool was not registered by workflow startup");
+	async function invokeTool(name: string, params: Record<string, unknown>) {
+		const definition = registeredTools.get(name);
+		assert.ok(definition, `${name} was not registered by workflow startup`);
 		assert.equal(definition.defaultActive, false);
 		const wrapped = wrapRegisteredTool(
 			{ definition, sourceInfo: { source: "extension", path: "/tmp/trio.ts", scope: "user", origin: "top-level" } },
 			{ createToolContext: () => ctx },
 		);
 		return await wrapped.execute("adapter-call", params, undefined, undefined);
+	}
+
+	function invokeDelegate(params: Record<string, unknown>) {
+		return invokeTool("trio_delegate_to_executor", params);
 	}
 
 	async function beginApproval(params: Record<string, unknown>) {
@@ -436,6 +440,7 @@ function createHarness(options: { mode?: "tui" | "rpc"; rpcChoice?: string } = {
 		fire,
 		start,
 		invokeDelegate,
+		invokeTool,
 		beginApproval,
 		pressedKey,
 		currentState,
@@ -694,5 +699,84 @@ test("Re-review: canonical approved handoff matches TUI and RPC plan views and p
 		);
 		assert.equal(persisted.length, 1);
 		assert.deepEqual(persisted[0].data.approvedHandoff, snapshot);
+	}
+});
+
+const interview = { questions: [
+	{ id: "Q1", title: "Rows", question: "Export all rows?", recommendation: "Yes" },
+	{ id: "Q2", title: "Header", question: "Include headers?", recommendation: "Yes" },
+	{ id: "Q3", title: "File", question: "Name the file orders.csv?", recommendation: "Yes" },
+] };
+
+function withWizard() {
+	const harness = createHarness();
+	harness.pi.registerTool({ name: "ask_user" });
+	harness.pi.setActiveTools([...harness.activeTools, "ask_user"]);
+	harness.ctx.tools = [{ name: "ask_user" }];
+	return harness;
+}
+
+test("Herdr: batch the round once, then allow resolution without another chat message", async () => {
+	const h = withWizard();
+	let calls = 0;
+	h.ctx.executeTool = async (name: string, { questions }: { questions: any[] }) => {
+		calls++;
+		assert.equal(name, "ask_user");
+		assert.equal(questions.length, 3);
+		const answers = questions.map((q, index) => {
+			assert.equal(q.type, "confirm");
+			assert.equal(q.allow_custom, true);
+			assert.match(q.question, new RegExp(`^Q${index + 1} .*Recommendation: Yes`, "s"));
+			return { question: q.question, answer: [true, false, "recent.csv"][index], cancelled: false };
+		});
+		return { isError: false, result: { details: { cancelled: false, answers } } };
+	};
+	await h.start("Export orders");
+	assert.ok(h.activeTools.includes("bash") && h.activeTools.includes("ask_user"));
+	const reply = await h.invokeTool("trio_plan_round", interview);
+	assert.equal(calls, 1);
+	assert.notEqual(reply.terminate, true);
+	assert.match(reply.content[0].text, /Q1: Yes\nQ2: No\nQ3: recent.csv/);
+	assert.equal(h.currentState().planning.replyReceived, true);
+	await h.invokeTool("trio_plan_resolve", { updates: ["All rows", "No headers", "recent.csv"].map((decision, i) =>
+		({ questionId: `Q${i + 1}`, status: "answered", decision })) });
+	assert.equal(h.currentState().planning.decisions.length, 3);
+	assert.equal(h.currentState().phase, "planning");
+	assert.equal(h.currentState().approvedHandoff, undefined);
+});
+
+test("Herdr: cancelled, failed or incomplete batches pause without recording replies", async () => {
+	for (const outcome of [
+		{ isError: false, result: { details: { cancelled: true, answers: [] } } },
+		{ isError: true, result: { details: {} } },
+		{ isError: false, result: { details: { cancelled: false, answers: [{ answer: true }] } } },
+	]) {
+		const h = withWizard();
+		h.ctx.executeTool = async () => outcome;
+		await h.start("Export orders");
+		const reply = await h.invokeTool("trio_plan_round", interview);
+		assert.equal(reply.terminate, true);
+		assert.equal(h.currentState().planning.replyReceived, false);
+		assert.equal(h.currentState().planning.openQuestions.length, 3);
+		assert.equal(h.currentState().phase, "planning");
+	}
+});
+
+test("Herdr: RPC and inactive wizard retain the original chat interview", async () => {
+	for (const h of [createHarness(), createHarness({ mode: "rpc" })]) {
+		if (h.ctx.mode === "rpc") {
+			h.pi.registerTool({ name: "ask_user" });
+			h.pi.setActiveTools([...h.activeTools, "ask_user"]);
+		}
+		h.ctx.tools = [{ name: "ask_user" }];
+		let called = false;
+		h.ctx.executeTool = async () => { called = true; };
+		await h.start("Export orders");
+		const reply = await h.invokeTool("trio_plan_round", interview);
+		assert.equal(called, false);
+		assert.equal(reply.terminate, true);
+		assert.match(reply.content[0].text, /Export all rows/);
+		await h.fire("before_agent_start", { messageType: "user" });
+		assert.equal(h.currentState().planning.replyReceived, true);
 	}
 });

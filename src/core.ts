@@ -20,7 +20,6 @@ export type TrioPhase = "idle" | "planning" | "executing" | "reviewing" | "final
 export type PlanningSubstate = "investigating" | "awaiting_answers" | "ready_for_confirmation";
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
-export const INSPECTION_TOOL_NAMES = ["read", "grep", "find", "ls"] as const;
 export const ALL_CONTROL_TOOL_NAMES: readonly string[] = [
 	...Object.values(TRANSITION_TOOLS),
 	...Object.values(PLANNING_TOOLS),
@@ -137,8 +136,6 @@ export interface ToolPolicyInfo {
 	sourceInfo?: ToolSourceInfo;
 	exposure?: string;
 	reachesTools?: unknown;
-	/** True only for legacy name-only string inputs that carry no Pi provenance metadata. */
-	legacyNameOnly?: boolean;
 }
 
 export type AvailableTool = string | ToolPolicyInfo;
@@ -355,24 +352,12 @@ export function mergeTrioConfig(base: TrioConfig | undefined, value: unknown, so
 function normalizeAvailableTools(availableTools: AvailableTool[]): Map<string, ToolPolicyInfo> {
 	const map = new Map<string, ToolPolicyInfo>();
 	for (const entry of availableTools) {
-		const info: ToolPolicyInfo | undefined = typeof entry === "string" ? { name: entry, legacyNameOnly: true } : entry;
+		const info: ToolPolicyInfo | undefined = typeof entry === "string" ? { name: entry } : entry;
 		if (!info || typeof info.name !== "string" || info.name === "") continue;
 		if (info.exposure === "hidden") continue;
 		map.set(info.name, info);
 	}
 	return map;
-}
-
-function isTrustedInspectionTool(info: ToolPolicyInfo): boolean {
-	if (!(INSPECTION_TOOL_NAMES as readonly string[]).includes(info.name)) return false;
-	// Pi production callers pass ToolInfo metadata. Name-only string callers are a legacy pure-helper
-	// convenience and carry no override information; when metadata is present it must prove builtin origin.
-	if (info.legacyNameOnly) return true;
-	// Trusted inspection tools must be Pi's own builtin tools, not extension overrides or custom wrappers.
-	if (info.sourceInfo?.source !== "builtin" || info.sourceInfo.path !== `builtin:${info.name}`) return false;
-	if (info.exposure !== undefined && info.exposure !== "direct") return false;
-	if (info.reachesTools !== undefined) return false;
-	return true;
 }
 
 export function getToolsForPhase(
@@ -391,24 +376,18 @@ export function getToolsForPhase(
 		return [...nonTrioAvailable, ...controlsAvailable([TRANSITION_TOOLS.submit])];
 	}
 
-	const originalSet = new Set(originalWithoutControls);
-	const inspection = INSPECTION_TOOL_NAMES.filter((name) => {
-		if (!originalSet.has(name) || !available.has(name)) return false;
-		const info = available.get(name);
-		return info !== undefined && isTrustedInspectionTool(info);
-	});
-
+	// Pi owns ordinary tool permissions (including extension overrides). Only Trio's
+	// own workflow controls change between phases.
 	if (phase === "planning") {
 		return [
-			...inspection,
+			...nonTrioAvailable,
 			...controlsAvailable([PLANNING_TOOLS.round, PLANNING_TOOLS.resolve, TRANSITION_TOOLS.delegate]),
 		];
 	}
 	if (phase === "reviewing") {
-		return [...inspection, ...controlsAvailable([TRANSITION_TOOLS.revise, TRANSITION_TOOLS.approve])];
+		return [...nonTrioAvailable, ...controlsAvailable([TRANSITION_TOOLS.revise, TRANSITION_TOOLS.approve])];
 	}
-
-	return inspection;
+	return nonTrioAvailable;
 }
 
 export function createPlanningState(): PlanningState {
@@ -689,7 +668,7 @@ export function formatPlanningStateReminder(state: TrioWorkflowState): string {
 	} else {
 		lines.push("Outstanding questions:");
 		for (const question of planning.openQuestions) {
-			lines.push(`- ${question.id} ${question.title}: ${question.question}${question.dependsOn.length ? ` (depends on ${question.dependsOn.join(", ")})` : ""}`);
+			lines.push(`- ${question.id} ${question.title}: ${question.question} Recommendation: ${question.recommendation}${question.dependsOn.length ? ` (depends on ${question.dependsOn.join(", ")})` : ""}`);
 		}
 	}
 
@@ -709,7 +688,7 @@ export function formatPlanningStateReminder(state: TrioWorkflowState): string {
 		);
 	} else {
 		lines.push(
-			`No outstanding questions. When no material decisions remain, call ${TRANSITION_TOOLS.delegate} to show the plan approval dialog.`,
+			`Use ${PLANNING_TOOLS.round} for any unresolved decisions (it invokes ask_user for you). Otherwise call ${TRANSITION_TOOLS.delegate} to show the plan approval dialog.`,
 		);
 	}
 
@@ -717,7 +696,7 @@ export function formatPlanningStateReminder(state: TrioWorkflowState): string {
 		"Approval rule: interview replies and model recommendations are not plan approval. Only an explicit Approve and execute choice for the frozen plan snapshot in the approval dialog can authorize execution.",
 	);
 	lines.push(
-		"Tool boundary: use only the permitted inspection tools for evidence. If a required tool or permission is missing, explain the blocker; never grant yourself additional tools. Do not edit files during planning.",
+		"Use active Pi tools to investigate facts before asking. For Git tasks inspect the checkout, branch, remotes, status and diff via bash. Do not implement, commit, push, or otherwise mutate the workspace during planning.",
 	);
 	return lines.join("\n");
 }
@@ -741,13 +720,13 @@ You are the planner and orchestrator. ${inspectionNotice}Investigate first. Read
 
 Identify the decisions the work depends on. Ask all currently independent, material questions in one numbered round. Do not ask a question that depends on an unanswered question in this round. Give each question a short title and a recommendation on a separate line, with the main trade-off. Phrase it so "yes" accepts the recommendation. Then stop and wait for the user.
 
-Use ${PLANNING_TOOLS.round} to record each round of structured questions (stable IDs such as Q1, Q2), then stop and wait for an actual user reply. Never simulate or invent answers. After a genuine user reply, use ${PLANNING_TOOLS.resolve} to record answered, unanswered and obsolete outcomes. Preserve answered items, carry forward unanswered ones, and recompute what is now relevant. If an answer changes, revisit dependent decisions. Challenge contradictions respectfully. Silence, "I don't know," and model recommendations are not consent. If a choice needs a prototype or more evidence, pause and explain what would resolve it. Do not build anything during planning.
+Use ${PLANNING_TOOLS.round} for each round (stable IDs such as Q1, Q2). It calls ask_user for you when available: do not ask twice or print a second questionnaire. If it returns answers, use ${PLANNING_TOOLS.resolve} immediately; if it pauses, wait for the user. Never simulate or invent answers. After a genuine user reply, use ${PLANNING_TOOLS.resolve} to record answered, unanswered and obsolete outcomes. Preserve answered items, carry forward unanswered ones, and recompute what is now relevant. If an answer changes, revisit dependent decisions. Challenge contradictions respectfully. Silence, "I don't know," and model recommendations are not consent. If a choice needs a prototype or more evidence, pause and explain what would resolve it. Do not build anything during planning.
 
 Once there are no unresolved material decisions, prepare the plan for explicit approval by calling ${TRANSITION_TOOLS.delegate} with task, scope, exclusions, agreed decisions, constraints, ordered steps, relevant files, observable acceptance criteria, and no open questions. Skip unnecessary rounds when the task is already precise. Never treat a reply to an interview question as permission to execute. A plan is not approved until the user explicitly chooses Approve and execute in the approval dialog shown by ${TRANSITION_TOOLS.delegate}. Only an explicit Approve and execute choice in the approval dialog authorizes execution.
 The transition tool must be the only tool call in its response. Do not give the user a final answer instead of delegating.
 
 Original task:
-${state.task}${planning.substate === "awaiting_answers" ? "\n\n[Planning state]\nWaiting for the user's reply to the current questions. Do not call tools until the user replies." : ""}`, config.planner.systemPrompt ?? "");
+${state.task}${planning.substate === "awaiting_answers" && !planning.replyReceived ? "\n\n[Planning state]\nWaiting for the user's reply to the current questions. Do not call tools until the user replies." : ""}`, config.planner.systemPrompt ?? "");
 	}
 
 	if (state.phase === "executing") {

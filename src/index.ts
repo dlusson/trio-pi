@@ -188,6 +188,27 @@ async function chooseModel(
 	return result ?? undefined;
 }
 
+// Use the installed pi-ask-herdr tool through Pi's own permission and event pipeline.
+// Do not parse rendered prose or treat a dismissed/partial wizard as assent.
+async function askInterviewRound(ctx: ExtensionToolContext, prompts: string[], signal?: AbortSignal): Promise<string[] | undefined> {
+	const questions = prompts.map((prompt) => ({
+		question: sanitizeHandoffText(prompt).trim(), type: "confirm", allow_custom: true,
+	}));
+	const outcome = await ctx.executeTool("ask_user", { questions }, { signal });
+	const details = outcome.result?.details;
+	if (outcome.isError || details?.cancelled !== false || !Array.isArray(details.answers) ||
+		details.answers.length !== questions.length) return undefined;
+	const replies: string[] = [];
+	for (const [index, prompt] of questions.entries()) {
+		const row = details.answers[index];
+		if (row?.cancelled !== false || row.question !== prompt.question) return undefined;
+		if (typeof row.answer === "boolean") replies.push(row.answer ? "Yes" : "No");
+		else if (typeof row.answer === "string" && row.answer.trim()) replies.push(sanitizeHandoffText(row.answer).trim());
+		else return undefined;
+	}
+	return replies;
+}
+
 export default function trioExtension(pi: ExtensionAPI) {
 	let config: TrioConfig | undefined;
 	let configPaths: string[] = [];
@@ -483,12 +504,12 @@ export default function trioExtension(pi: ExtensionAPI) {
 
 		pi.registerTool({
 			name: PLANNING_TOOLS.round,
-			label: "Record Trio Planning Round",
+			label: "Ask Trio Planning Questions",
 			description:
-				"Record one round of independent, material planning questions with stable IDs, then stop and wait for the user's actual reply. The plan is not approved by asking questions.",
-			promptSnippet: "Record an interview round of independent planning questions and wait for the user.",
+				"Ask one round of independent planning questions with stable IDs. Calls ask_user automatically in the TUI, otherwise waits for a chat reply. Never approves a plan.",
+			promptSnippet: "Run the planning interview via ask_user and record the round.",
 			promptGuidelines: [
-				`Use ${PLANNING_TOOLS.round} as the only tool call in its response after investigating, then stop and wait for the user's actual reply.`,
+				`Use ${PLANNING_TOOLS.round} as the only call for an interview round. It invokes ask_user for you. Do not also ask in chat or call ask_user separately.`,
 			],
 			parameters: Type.Object({
 				questions: Type.Array(
@@ -504,8 +525,12 @@ export default function trioExtension(pi: ExtensionAPI) {
 			}),
 			defaultActive: false,
 			executionMode: "sequential",
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				return toPiToolResult(await controller.handlePlanRoundTool(params, ctx));
+			reachesTools: () => ["ask_user"],
+			async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+				const canAsk = ctx.mode === "tui" && ctx.hasUI && pi.getActiveTools().includes("ask_user") &&
+					ctx.tools?.some((tool) => tool.name === "ask_user");
+				const ask = canAsk ? (prompts: string[]) => askInterviewRound(ctx, prompts, signal) : undefined;
+				return toPiToolResult(await controller.handlePlanRoundTool(params, ctx, ask, signal));
 			},
 		});
 
@@ -513,10 +538,10 @@ export default function trioExtension(pi: ExtensionAPI) {
 			name: PLANNING_TOOLS.resolve,
 			label: "Record Trio Interview Answers",
 			description:
-				"After a genuine new user reply, record the user's answered, unanswered and obsolete decisions for the current round. Never invent or simulate answers.",
+				"After wizard answers or a new chat reply, record the user's answered, unanswered and obsolete decisions for the current round. Never invent or simulate answers.",
 			promptSnippet: "Record the user's answers to the current Trio interview round.",
 			promptGuidelines: [
-				`Use ${PLANNING_TOOLS.resolve} only after a genuine new user turn replies to ${PLANNING_TOOLS.round}; preserve unanswered questions and mark obsolete branches.`,
+				`Use ${PLANNING_TOOLS.resolve} only after ${PLANNING_TOOLS.round} returns wizard answers or the user replies in chat; preserve unanswered questions and mark obsolete branches.`,
 			],
 			parameters: Type.Object({
 				updates: Type.Array(

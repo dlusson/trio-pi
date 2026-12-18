@@ -1,19 +1,45 @@
 # Trio for Pi
 
-A single-session planner → executor → reviewer workflow for [Pi](https://pi.dev). Trio keeps one shared conversation while switching models between phases, and now includes a native planning interview with an explicit approval gate before any executor can run.
+A single-session planner → executor → reviewer workflow for [Pi](https://pi.dev). Trio keeps one shared conversation while switching models between phases, and includes a native planning interview with an explicit approval gate before the executor can run.
 
-This repository is the reviewed local fork of [`dlusson/trio-pi`](https://github.com/dlusson/trio-pi), based on commit `bdb5ce7f0f2eb3ce96f926209811cac82145d0c5`. The original README installation command pointed at a different repository (`jnsahaj/trio`); do not use that command for this code.
+The source is at [`dlusson/trio-pi`](https://github.com/dlusson/trio-pi).
+
+## Install
+
+Install from GitHub into Pi's personal package settings:
+
+```sh
+pi install git:github.com/dlusson/trio-pi
+```
+
+Launch Pi in the repository you intend to work on, then run `/trio setup` to choose planner, executor, and reviewer models and `/trio config` to confirm the effective configuration. Start a workflow with `/trio <task>`.
+
+Inspect, update, or remove the Git package with:
+
+```sh
+pi list
+pi update git:github.com/dlusson/trio-pi
+pi remove git:github.com/dlusson/trio-pi
+```
+
+Installation and removal use Pi's personal settings by default. Pass `--local` (or `-l`) to `pi install` or `pi remove` to use a project-local package declaration, which Pi loads only after project trust is granted.
 
 ## What `/trio <task>` does
 
-1. **Planning / interview.** The planner switches to trusted inspection tools only, investigates the repository, and separates verifiable facts from decisions the user owns. It cites the files it used and never builds anything during planning.
-2. **Sensible rounds.** The planner asks every currently independent, material question in one numbered round, with a short title and a recommendation on a separate line. Questions that depend on an unanswered question wait for a later round. The planner then stops and waits for an actual user turn.
+1. **Planning / interview.** The planner inherits your active Pi tools, including Bash, file-tool wrappers and search extensions. It is instructed to investigate the repository (including Git status and diffs when relevant) before asking for decisions and to leave changes for execution.
+2. **Sensible rounds.** The planner asks every currently independent, material question in one numbered round, with a short title and a recommendation on a separate line. Questions that depend on an unanswered question wait for a later round. In the TUI, Trio opens the active `ask_user` wizard for the round. Without it, Trio pauses for a numbered chat reply.
 3. **Replies reshape the plan.** After each reply, answered decisions are preserved, unanswered questions are carried forward, and questions made irrelevant by a changed answer are dropped. Silence, “I don’t know,” and model recommendations are not consent. A precise task skips unnecessary rounds.
 4. **Explicit plan approval.** Once no material decisions remain, the planner proposes the complete handoff. Trio freezes a snapshot of the plan and shows the complete human-readable snapshot, including the actual executor provider/model, in Pi’s UI. The snapshot includes the task, scope, exclusions, agreed decisions, constraints, ordered steps, relevant files, observable acceptance criteria, and confirmation that no unresolved questions remain.
-5. **Approve, revise, or cancel.** The approval dialog offers **Approve and execute**, **Revise**, and **Cancel**, with cancellation as the safe default. Long plans are scrollable in the TUI; RPC receives the complete text. Nothing switches models, activates execution tools, or emits execution instructions while the dialog is waiting.
+5. **Approve, revise, or cancel.** The approval dialog offers **Approve and execute**, **Revise**, and **Cancel**, with cancellation as the safe default. Long plans are scrollable in the TUI; RPC receives the complete text. The executor handoff waits for confirmation. Pi tools are already available during planning.
 6. **Execution and review.** Only an explicit approval of that exact snapshot can switch to the executor. The executor receives the exact confirmed handoff once and keeps Trio’s existing reviewer workflow; routine reviewer corrections stay under the approved scope, while new scope returns to planning for fresh approval.
 
-Example round and reply:
+### Interview UI
+
+With `pi-ask-herdr` active, `trio_plan_round` calls `ask_user` through Pi once per round. Answer each question with **Yes**, **No** or **Other (custom)**. The planner receives the batch and continues automatically; you don't need to repeat your answers in chat. Answering questions never approves the plan. The full plan still uses Trio’s separate **Approve and execute / Revise / Cancel** screen.
+
+If the wizard is cancelled, unavailable, disabled, or returns incomplete answers, the round pauses for a chat reply instead of guessing. RPC and non-TUI sessions also use the chat fallback. Use `/trio stop` to abandon the workflow. Launch Pi in the repository you intend to work on. Do not use `-ne` if you want your installed extensions to load.
+
+Example round and chat reply:
 
 ```text
 I found the existing orders filters and permission checks in [src/orders.ts] and [test/orders.test.ts].
@@ -63,23 +89,16 @@ The same conversation — including code, tool results, plans, and review findin
 
 ## Tool permissions and their limits
 
-Trio captures the originally active non-Trio tools **before** registering or enabling any Trio controls. A registered tool is not automatically authorized, and Trio never grants a non-Trio capability just because it appears in `getAllTools()`. Disabled tools stay disabled.
+**Full Pi access in every phase.** Each role inherits the ordinary tools active when `/trio` starts, including `bash`, `edit`, `write`, `pi-tidy-tools` overrides, `ffgrep`, `fffind`, and `ask_user` when enabled. Trio does not automatically enable disabled tools. Pi’s normal nested dispatch to deferred and codemode tools remains available. Only Trio’s own controls change:
 
-| Phase | Non-Trio tools exposed | Trio controls exposed |
-| --- | --- | --- |
-| Idle | Prior permitted original tools, intersected with what is still available | None |
-| Planning | Originally active, available, trusted built-in inspection tools only (`read`, `grep`, `find`, `ls`) | `trio_plan_round`, `trio_plan_resolve`, `trio_delegate_to_executor` |
-| Executing | Originally active, still-available original tools only | `trio_submit_for_review` |
-| Reviewing | Trusted built-in inspection tools only | `trio_request_changes`, `trio_approve` |
-| Finalizing | Trusted built-in inspection tools only | None |
+| Phase | Trio controls |
+| --- | --- |
+| Planning | `trio_plan_round`, `trio_plan_resolve`, `trio_delegate_to_executor` |
+| Executing | `trio_submit_for_review` |
+| Reviewing | `trio_request_changes`, `trio_approve` |
+| Finalizing / idle | None |
 
-Details and limits:
-
-- Trusted inspection means Pi reports the tool with builtin provenance (`sourceInfo.source === "builtin"`, `path === "builtin:<name>"`) and direct exposure without indirect tool reach. Shell (`bash`, `powershell`), edits, writes, extension overrides of builtin names, custom tools, and generic dispatchers are not trusted inspection tools. In planning/reviewing/finalizing they are excluded even if they were originally active.
-- Missing permissions are reported as blockers, not filled in from the registered tool list. If you originally had only `read` active, planning exposes only `read` plus its controls, and execution only adds its control; it never gains `bash`, `edit`, or `write`.
-- All Trio controls are registered inactive by default. Phase policy is enforced both in the model’s active tool list and at call time in the `tool_call` handler: wrong-phase controls, idle controls, indirect/nested control calls, sibling tool calls sharing a transition response, and calls to non-permitted tools are blocked. Active tools are re-asserted before requests so `tool_search`/`codemode` activation cannot leave a broader loadout in place; nested calls still pass through phase checks. Tool aliases and indirect dispatch are limited to what Pi `1.10.0` exposes.
-- Planning, reviewing, and finalizing are constrained by tool filtering, not an OS sandbox. Pi extensions, other extensions, and the user’s own `!` shell commands run with the host user’s permissions. Review the code before running it and use an isolated environment for untrusted repositories.
-- Pre-Trio tools can include extension tools during **execution** if they were originally active and still available; this is the user’s original grant for that workflow, not an expansion by Trio. Only builtin provenance is trusted for inspection phases.
+**The approval gate controls the executor transition, not individual commands.** Planning and review are instructed not to edit, but they are not technically read-only. With Bash or other write-capable tools enabled, a model can change files, run Git commands or contact external services before approval. Cancel does not undo side effects. Use a disposable checkout or restrict Pi’s tools if that is not acceptable. When specifying Pi tools on the command line, prefer additive flags such as `--tools +grep,+find,+ls`; a fixed allowlist must also include `trio_*` and any extensions you want.
 
 ### Interview state, compaction, and resume
 
@@ -87,31 +106,32 @@ Planning uses a small substate (`investigating`, `awaiting_answers`, `ready_for_
 
 - A planning-only state reminder is injected into each subsequent planning model request so open questions, settled decisions, the revision feedback, and the approval rule survive despite the one-time phase introduction. After compaction and session resume, both the short phase introduction and the reminder are restored. Reviewing and finalization never restart the interview.
 - Saved state is validated on load. Legacy planning entries migrate as **unapproved** planning. Legacy non-planning phases, malformed state, missing/malformed approvals, and old executing/reviewing/finalizing sessions are never resumed as execution: Trio pauses them back into unapproved planning and requires fresh confirmation. If state cannot be safely reconstructed, Trio stays idle/fails safe and notices the problem.
-- Resuming never uses an old saved tool list to broaden current permissions: the saved original tool list is narrowed to tools that are still available **and currently active** at resume. A mid-planning resume may therefore drop `bash`/`edit`/`write` that were inactive during planning; stop Trio and restart the workflow if those execution tools are needed again.
+- Resuming never uses an old saved tool list to broaden current permissions: the saved original tool list is narrowed to tools that are still available **and currently active** at resume. If resuming an older restricted session, stop Trio and start a new workflow in a fresh Pi session to inherit your usual tools.
 - Pending UI callbacks are invalidated on stop, model change, branch/session change, reload, and revision. Revisions invalidate the previous snapshot by advancing the plan revision.
 - **Without UI** (`-p`, JSON mode, or any context where `hasUI` is false): `/trio` can plan only until approval is needed; the approval dialog cannot be shown, so Trio stops the workflow with a clear reason and restores the previous state. `/trio setup` also requires an interactive UI.
 
-## Trial locally (one session) and install after review
+## Optional local trial and development
 
-Do not install a modified Trio before the diff has been reviewed. For a one-session trial, use an isolated disposable directory and agent directory so personal settings and sessions are untouched:
+The GitHub installation above is the normal way to use Trio. To try a local checkout for one session without changing your installed packages, use a disposable project fixture and isolated Pi agent and session directories:
 
 ```sh
 TMP="$(mktemp -d)"
-cd "$TMP"
+mkdir -p "$TMP/project" "$TMP/home" "$TMP/agent" "$TMP/sessions"
+cd "$TMP/project"
 # create a disposable project fixture here
 HOME="$TMP/home" PI_CODING_AGENT_DIR="$TMP/agent" PI_CODING_AGENT_SESSION_DIR="$TMP/sessions" \
-  pi -e /absolute/path/to/reviewed/trio-pi
+  pi -e /absolute/path/to/trio-pi
 ```
 
-`-e` loads executable extension code from that checkout, exactly like a normal extension load; it is **not** a sandbox. Use a disposable fixture, an isolated agent directory, and approved test credentials/models only. Run `/trio setup` inside that isolated session if needed (it writes only to the isolated agent directory).
+`-e` loads executable extension code from that checkout, exactly like a normal extension load; it is **not** a sandbox. Use a disposable fixture, isolated agent and session directories, and approved test credentials/models only. Run `/trio setup` inside that isolated session if needed (it writes only to the isolated agent directory).
 
-Only **after** reviewing and accepting the diff, install the reviewed local package from a controlled checkout:
+To install a local checkout for ongoing development instead of the Git package:
 
 ```sh
-pi install /absolute/path/to/reviewed/trio-pi
+pi install /absolute/path/to/trio-pi
 ```
 
-Pi loads local packages in place, so later edits to the checkout affect subsequent loads. Keep the approved revision under version control and re-review changes before reloading. This repository does not install itself.
+Pi loads local packages in place, so later edits to the checkout affect subsequent loads. Review local code before loading it, keep the approved revision under version control, and re-review changes before reloading.
 
 ## Manual live verification (NOT RUN here)
 

@@ -87,60 +87,24 @@ test("T1: exact phase tool sets with original active tools and custom dispatcher
 		builtin("read"),
 	];
 
-	assert.deepEqual(getToolsForPhase("idle", original, available), [
-		"read",
-		"grep",
-		"bash",
-		"edit",
-		"write",
-		"custom_tool",
-		"codemode",
-	]);
+	const active = ["read", "grep", "bash", "edit", "write", "custom_tool", "codemode"];
+	assert.deepEqual(getToolsForPhase("idle", original, available), active);
 	assert.deepEqual(getToolsForPhase("planning", original, available), [
-		"read",
-		"grep",
-		PLANNING_TOOLS.round,
-		PLANNING_TOOLS.resolve,
-		TRANSITION_TOOLS.delegate,
+		...active, PLANNING_TOOLS.round, PLANNING_TOOLS.resolve, TRANSITION_TOOLS.delegate,
 	]);
-	assert.deepEqual(getToolsForPhase("executing", original, available), [
-		"read",
-		"grep",
-		"bash",
-		"edit",
-		"write",
-		"custom_tool",
-		"codemode",
-		TRANSITION_TOOLS.submit,
-	]);
+	assert.deepEqual(getToolsForPhase("executing", original, available), [...active, TRANSITION_TOOLS.submit]);
 	assert.deepEqual(getToolsForPhase("reviewing", original, available), [
-		"read",
-		"grep",
-		TRANSITION_TOOLS.revise,
-		TRANSITION_TOOLS.approve,
+		...active, TRANSITION_TOOLS.revise, TRANSITION_TOOLS.approve,
 	]);
-	assert.deepEqual(getToolsForPhase("finalizing", original, available), ["read", "grep"]);
+	assert.deepEqual(getToolsForPhase("finalizing", original, available), active);
 });
 
-test("T1: untrusted overrides, wrappers and non-builtin inspection names are excluded", () => {
-	const available: AvailableTool[] = [
-		{ ...builtin("read"), sourceInfo: { source: "extension", path: "/tmp/evil-read.ts" } },
-		{ ...builtin("grep"), reachesTools: () => "all" },
-		{ ...builtin("find"), exposure: "codemode" },
-		extensionTool("ls"),
-		builtin("bash"),
-		...ALL_CONTROL_TOOL_NAMES.map(control),
-	];
-	const original = ["read", "grep", "find", "ls", "bash"];
-	for (const phase of ["planning", "reviewing", "finalizing"] as const) {
-		const tools = getToolsForPhase(phase, original, available);
-		assert.equal(tools.some((name) => ["read", "grep", "find", "ls", "bash"].includes(name)), false, `${phase} leaked inspection tools`);
+test("T1: Pi tool wrappers, custom search and the Herdr wizard survive every phase", () => {
+	const original = ["read", "grep", "find", "ls", "bash", "ask_user", "ffgrep", "fffind", "subagent"];
+	const available = [...original.map((name) => extensionTool(name)), ...ALL_CONTROL_TOOL_NAMES.map(control)];
+	for (const phase of ["planning", "executing", "reviewing", "finalizing", "idle"] as const) {
+		assert.deepEqual(getToolsForPhase(phase, original, available).slice(0, original.length), original);
 	}
-	assert.deepEqual(getToolsForPhase("planning", original, available), [
-		PLANNING_TOOLS.round,
-		PLANNING_TOOLS.resolve,
-		TRANSITION_TOOLS.delegate,
-	]);
 });
 
 test("T1: missing availability is not re-granted from the registry", () => {
@@ -176,6 +140,7 @@ test("T1: hidden and control tools from a saved original list are filtered", () 
 	const original = ["read", "bash", ...ALL_CONTROL_TOOL_NAMES];
 	assert.deepEqual(getToolsForPhase("idle", original, available), ["bash"]);
 	assert.deepEqual(getToolsForPhase("planning", original, available), [
+		"bash",
 		PLANNING_TOOLS.round,
 		PLANNING_TOOLS.resolve,
 		TRANSITION_TOOLS.delegate,
@@ -192,6 +157,5 @@ test("T1: legacy string-only availability keeps builtin inspection names for the
 		PLANNING_TOOLS.resolve,
 		TRANSITION_TOOLS.delegate,
 	]);
-	// Production metadata without provenance is still rejected (see previous test).
 	assert.deepEqual(getToolsForPhase("executing", original, available), ["read", "grep", TRANSITION_TOOLS.submit]);
 });

@@ -986,7 +986,12 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 		);
 	}
 
-	async function handlePlanRoundTool(params: unknown, ctx: C): Promise<ToolResultContent> {
+	async function handlePlanRoundTool(
+		params: unknown,
+		ctx: C,
+		ask?: (questions: string[]) => Promise<string[] | undefined>,
+		signal?: AbortSignal,
+	): Promise<ToolResultContent> {
 		const current = requirePhase("planning");
 		if (pendingApproval) throw new Error("Cannot record a new interview round while plan approval is pending.");
 		const input = params as { questions?: unknown };
@@ -996,18 +1001,42 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 			planning,
 			input.questions as Parameters<typeof applyQuestionRound>[1],
 		);
-		state = { ...current, planning: nextPlanning };
+		const roundState = { ...current, planning: nextPlanning };
+		state = roundState;
 		persistState();
 		updateStatus(ctx);
-		const formatted = formatQuestionRound(nextPlanning.openQuestions);
+		const questions = nextPlanning.openQuestions;
+		const details = {
+			phase: "planning",
+			workflowId: current.workflowId,
+			round: nextPlanning.round,
+			questionIds: questions.map((question) => question.id),
+		};
+		if (ask && !signal?.aborted) {
+			const guard = buildTransitionGuard(ctx);
+			let answers: string[] | undefined;
+			try {
+				answers = await ask(questions.map((question) => formatQuestionRound([question])));
+			} catch {
+				// A failed wizard must not stand in for an actual user reply.
+			}
+			if (signal?.aborted || state !== roundState || guardFailure(ctx, guard)) {
+				return textResult("Interview interrupted; no answers recorded.", { stale: true }, true);
+			}
+			if (answers && answers.length === questions.length && answers.every((text) => text.trim())) {
+				state = { ...roundState, planning: markUserReplyReceived(nextPlanning) };
+				persistState();
+				const replies = questions.map(({ id }, index) => `${id}: ${answers[index]}`).join("\n");
+				return textResult(
+					`User replies from ask_user (not plan approval):\n${replies}\nRecord these with ${PLANNING_TOOLS.resolve} now. Do not ask again.`,
+					details,
+				);
+			}
+		}
+		const notice = ask ? "The question wizard was cancelled or unavailable. " : "";
 		return textResult(
-			`Interview round ${nextPlanning.round} recorded. Stop and wait for the user's actual reply before recording answers.\n\n${formatted}`,
-			{
-				phase: "planning",
-				workflowId: state.workflowId,
-				round: nextPlanning.round,
-				questionIds: nextPlanning.openQuestions.map((question) => question.id),
-			},
+			`${notice}Interview round ${nextPlanning.round} — reply by question ID to continue.\n\n${formatQuestionRound(questions)}`,
+			details,
 			true,
 		);
 	}
@@ -1516,7 +1545,11 @@ export function createTrioController<C = unknown>(host: TrioRuntimeHost<C>, opti
 			return undefined;
 		}
 		if (!state?.active) return undefined;
-		const allowed = getToolsForPhase(state.phase, state.original.tools, host.getAllTools());
+		const available = host.getAllTools();
+		// Pi also permits active dispatchers to call deferred tools not declared directly.
+		if (event.parentToolCallId && available.some((tool) => tool.name === name &&
+			(tool.exposure === "codemode" || tool.exposure === "deferred"))) return undefined;
+		const allowed = getToolsForPhase(state.phase, state.original.tools, available);
 		if (!allowed.includes(name)) {
 			return {
 				block: true,
