@@ -4,6 +4,17 @@ A single-session planner → executor → reviewer workflow for [Pi](https://pi.
 
 The source is at [`dlusson/trio-pi`](https://github.com/dlusson/trio-pi).
 
+## TL;DR — what changed from the forked base
+
+This fork starts from [`dlusson/trio-pi` at `bdb5ce7`](https://github.com/dlusson/trio-pi/tree/bdb5ce7f0f2eb3ce96f926209811cac82145d0c5). The original README's install command pointed at a different repository (`jnsahaj/trio`). Main changes:
+
+- **Native planning interview before execution.** `/trio <task>` has the planner investigate, then ask unresolved decisions in numbered, independent rounds (`trio_plan_round` / `trio_plan_resolve`), using Pi's `ask_user` wizard when available and falling back to chat. Settled decisions, open questions, feedback, and plan revisions live in branch-local session state and survive compaction and resume.
+- **Explicit human plan approval.** `trio_delegate_to_executor` no longer switches straight to the executor. It freezes a canonical handoff snapshot (scope, decisions, constraints, ordered steps, relevant files, acceptance criteria, and actual executor destination) and waits for **Approve and execute / Revise / Cancel** in Pi's UI. Revise returns to planning with feedback; Cancel/Escape/stop/no-UI/errors fail closed and restore state. Stale callbacks, delayed role switches, external model changes, and destination drift cannot revive execution. Human plan approval remains separate from the reviewer's `trio_approve`.
+- **Review-round and failure behavior.** Explicit `maxReviewRounds` (including `0`) is preserved; reaching the cap stops with unresolved findings and a **NOT APPROVED** outcome instead of telling the reviewer to approve (uncapped remains the default). Reviewer `newScope: true` returns to planning for fresh approval; canonical handoff sanitization strips terminal escape metadata consistently from the approval view, persisted snapshot, and executor handoff.
+- **Configuration and setup.** `/trio setup` now selects optional per-role thinking levels (including Pi 1.10 `max`), and configuration resolves in layers: global `~/.pi/agent/trio.json`, trusted project `.pi/trio.json`, then session-scoped overrides via `/trio session` (with `/trio session clear`). `/trio config` shows effective settings and sources.
+- **Tool behavior.** Trio leaves ordinary Pi tools as Pi provides them (including Bash/edit/write, overrides, and deferred/codemode dispatch) and only swaps its own phase controls. The approval gate controls the executor transition, not individual tool calls; planning is not technically read-only unless you restrict Pi's tools. See the privacy and setup warnings below.
+- **Verification and docs.** Added pure policy/state, mocked orchestration, and real Pi TUI adapter tests (plus `npm run typecheck`), corrected GitHub/local install and trust guidance, documented the review-cap and scope limitations, and added credits/license notices and manual verification steps.
+
 ## Install
 
 Install from GitHub into Pi's personal package settings:
