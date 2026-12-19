@@ -11,6 +11,7 @@ import {
 	getToolsForPhase,
 	mergeTrioConfig,
 	type ApprovedHandoff,
+	type ThinkingLevel,
 	type TrioConfig,
 	type TrioWorkflowState,
 } from "../src/core.ts";
@@ -135,7 +136,7 @@ class FakeHost implements TrioRuntimeHost<Record<string, never>> {
 	activeTools: string[];
 	allTools: ReturnType<typeof allStandardTools>;
 	activeModel: { provider: string; model: string } | undefined;
-	thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" = "medium";
+	thinkingLevel: ThinkingLevel = "medium";
 	models = new Map<string, { provider: string; model: string; contextWindow: number }>();
 	failModelKeys = new Set<string>();
 	entries: BranchMessageEntry[] = [];
@@ -1305,6 +1306,34 @@ test("Review: the Pi 1.10 max thinking level survives persistence", async () => 
 	Object.assign(host, { thinkingLevel: "max" });
 	await startWorkflow(host, controller, ctx);
 	assert.equal(parsePersistedWorkflowState(host.lastPersistedState())?.original.thinkingLevel, "max");
+});
+
+test("Configured planner medium and executor max thinking levels apply per phase and restore the original", async () => {
+	const config = testConfig({
+		planner: { provider: "prov", model: "planner", thinkingLevel: "medium" },
+		executor: { provider: "prov", model: "executor", thinkingLevel: "max" },
+		reviewer: { provider: "prov", model: "reviewer" },
+	});
+	const { host, controller, ctx } = setup({ config });
+	host.thinkingLevel = "low";
+
+	await startWorkflow(host, controller, ctx);
+	assert.equal(controller.getState()?.phase, "planning");
+	assert.equal(host.thinkingLevel, "medium");
+
+	await delegateAndApprove(host, controller, ctx);
+	assert.equal(controller.getState()?.phase, "executing");
+	assert.equal(host.thinkingLevel, "max");
+	assert.equal(controller.getState()?.approvedHandoff?.destination.thinkingLevel, "max");
+
+	await controller.stopWorkflow(ctx);
+	assert.equal(controller.getState()?.phase, "idle");
+	assert.equal(host.activeModel?.model, "original");
+	assert.equal(host.thinkingLevel, "low");
+	assert.deepEqual(
+		host.calls.filter((call) => call.type === "set_thinking").map((call) => call.level),
+		["medium", "max", "low"],
+	);
 });
 
 test("Review: asking a settled question again cannot create unreadable state", async () => {

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Model } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, type Model } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -25,6 +25,7 @@ import {
 	TRANSITION_TOOLS,
 	mergeTrioConfig,
 	sanitizeHandoffText,
+	type ThinkingLevel,
 	type TrioConfig,
 	type TrioRoleConfig,
 } from "./core.ts";
@@ -36,6 +37,7 @@ import {
 } from "./workflow.ts";
 
 const CONFIG_FILE_NAME = "trio.json";
+const NO_THINKING_OVERRIDE = "No override";
 const APPROVAL_OPTIONS = ["Approve and execute", "Revise", "Cancel"] as const;
 // Non-TUI selectors start on their first option, so put the safe cancellation default first there.
 const RPC_APPROVAL_OPTIONS = ["Cancel", "Revise", "Approve and execute"] as const;
@@ -188,6 +190,44 @@ async function chooseModel(
 	return result ?? undefined;
 }
 
+async function chooseThinkingLevel(
+	ctx: ExtensionContext,
+	model: Model<any>,
+	roleLabel: string,
+): Promise<ThinkingLevel | null | undefined> {
+	// Non-reasoning models have no meaningful choice; keep the optional override unset.
+	if (!model.reasoning) return null;
+	const supportedLevels = getSupportedThinkingLevels(model);
+	if (supportedLevels.length === 0) return null;
+	const options: Array<[string, ThinkingLevel | null]> = [[NO_THINKING_OVERRIDE, null]];
+	for (const level of supportedLevels) options.push([level, level as ThinkingLevel]);
+	const optionToLevel = new Map(options);
+	const selected = await ctx.ui.select(
+		`Trio setup: choose the ${roleLabel} thinking level (${modelKey(model)})`,
+		[...optionToLevel.keys()],
+	);
+	if (selected === undefined || !optionToLevel.has(selected)) return undefined;
+	return optionToLevel.get(selected) ?? null;
+}
+
+async function chooseRoleConfig(
+	ctx: ExtensionContext,
+	model: Model<any>,
+	roleLabel: string,
+): Promise<TrioRoleConfig | undefined> {
+	const thinkingLevel = await chooseThinkingLevel(ctx, model, roleLabel);
+	if (thinkingLevel === undefined) return undefined;
+	return {
+		provider: model.provider,
+		model: model.id,
+		...(thinkingLevel === null ? {} : { thinkingLevel }),
+	};
+}
+
+function formatRoleSummary(role: TrioRoleConfig): string {
+	return `${role.provider}/${role.model} (thinking: ${role.thinkingLevel ?? "no override"})`;
+}
+
 // Use the installed pi-ask-herdr tool through Pi's own permission and event pipeline.
 // Do not parse rendered prose or treat a dismissed/partial wizard as assent.
 async function askInterviewRound(ctx: ExtensionToolContext, prompts: string[], signal?: AbortSignal): Promise<string[] | undefined> {
@@ -237,8 +277,18 @@ export default function trioExtension(pi: ExtensionAPI) {
 			ctx.ui.notify("Trio setup cancelled.", "info");
 			return undefined;
 		}
+		const plannerConfig = await chooseRoleConfig(ctx, planner, "planner");
+		if (!plannerConfig) {
+			ctx.ui.notify("Trio setup cancelled.", "info");
+			return undefined;
+		}
 		const executor = await chooseModel(ctx, models, "Trio setup: choose the executor model");
 		if (!executor) {
+			ctx.ui.notify("Trio setup cancelled.", "info");
+			return undefined;
+		}
+		const executorConfig = await chooseRoleConfig(ctx, executor, "executor");
+		if (!executorConfig) {
 			ctx.ui.notify("Trio setup cancelled.", "info");
 			return undefined;
 		}
@@ -262,18 +312,23 @@ export default function trioExtension(pi: ExtensionAPI) {
 			}
 			reviewer = selectedReviewer;
 		}
+		const reviewerConfig = await chooseRoleConfig(ctx, reviewer, "reviewer");
+		if (!reviewerConfig) {
+			ctx.ui.notify("Trio setup cancelled.", "info");
+			return undefined;
+		}
 
 		const selectedConfig: TrioConfig = {
-			planner: { provider: planner.provider, model: planner.id },
-			executor: { provider: executor.provider, model: executor.id },
-			reviewer: { provider: reviewer.provider, model: reviewer.id },
+			planner: plannerConfig,
+			executor: executorConfig,
+			reviewer: reviewerConfig,
 		};
 		mkdirSync(getAgentDir(), { recursive: true });
 		writeFileSync(configPath, `${JSON.stringify(selectedConfig, null, 2)}\n`, "utf8");
 		config = selectedConfig;
 		configPaths = [configPath];
 		ctx.ui.notify(
-			`Trio setup complete.\nPlanner: ${modelKey(planner)}\nExecutor: ${modelKey(executor)}\nReviewer: ${modelKey(reviewer)}\nSaved to ${configPath}. Edit the configuration there or run /trio setup again.`,
+			`Trio setup complete.\nPlanner: ${formatRoleSummary(selectedConfig.planner)}\nExecutor: ${formatRoleSummary(selectedConfig.executor)}\nReviewer: ${formatRoleSummary(selectedConfig.reviewer)}\nSaved to ${configPath}. Edit the configuration there or run /trio setup again.`,
 			"info",
 		);
 		return selectedConfig;

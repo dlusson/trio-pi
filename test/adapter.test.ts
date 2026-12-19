@@ -117,7 +117,12 @@ const CONFIG = {
 const tempRoot = mkdtempSync(join(tmpdir(), "trio-adapter-test-"));
 const agentDir = join(tempRoot, "agent");
 mkdirSync(agentDir, { recursive: true });
-writeFileSync(join(agentDir, "trio.json"), JSON.stringify(CONFIG, null, 2));
+function writeAdapterConfig(value: unknown): string {
+	const text = `${JSON.stringify(value, null, 2)}\n`;
+	writeFileSync(join(agentDir, "trio.json"), text, "utf8");
+	return text;
+}
+writeAdapterConfig(CONFIG);
 const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 process.env.PI_CODING_AGENT_DIR = agentDir;
 after(() => {
@@ -126,7 +131,7 @@ after(() => {
 	rmSync(tempRoot, { recursive: true, force: true });
 });
 
-function makeModel(id: string) {
+function makeModel(id: string, overrides: Record<string, unknown> = {}) {
 	return {
 		id,
 		name: id,
@@ -138,6 +143,7 @@ function makeModel(id: string) {
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 100_000,
 		maxTokens: 8192,
+		...overrides,
 	};
 }
 
@@ -169,16 +175,28 @@ function handoffParams(overrides: Record<string, unknown> = {}) {
 	};
 }
 
-function createHarness(options: { mode?: "tui" | "rpc"; rpcChoice?: string } = {}) {
+type SelectResponse =
+	| string
+	| undefined
+	| Error
+	| ((title: string, options: string[]) => string | undefined);
+
+function createHarness(options: {
+	mode?: "tui" | "rpc";
+	rpcChoice?: string;
+	selectResults?: SelectResponse[];
+	modelOptions?: Record<string, Record<string, unknown>>;
+} = {}) {
 	const mode = options.mode ?? "tui";
 	const rpcChoice = options.rpcChoice ?? "Cancel";
+	const selectResults = options.selectResults ? [...options.selectResults] : undefined;
 	const selectCalls: Array<{ title: string; options: string[] }> = [];
 	const projectDir = join(tempRoot, `project-${Math.random().toString(36).slice(2, 10)}`);
 	mkdirSync(join(projectDir, "src"), { recursive: true });
 	mkdirSync(join(projectDir, "test"), { recursive: true });
 	const models = new Map<string, ReturnType<typeof makeModel>>();
 	for (const id of ["planner", "executor", "reviewer", "original", "other"]) {
-		const model = makeModel(id);
+		const model = makeModel(id, options.modelOptions?.[id]);
 		models.set(`prov/${id}`, model);
 	}
 
@@ -209,6 +227,7 @@ function createHarness(options: { mode?: "tui" | "rpc"; rpcChoice?: string } = {
 	let activeComponent: any;
 	let componentResolve: (() => void) | undefined;
 	let componentPromise = Promise.resolve();
+	let componentWaiters: Array<(component: any) => void> = [];
 	let renderRequests = 0;
 
 	const keybindings = new KeybindingsManager(TUI_KEYBINDINGS);
@@ -257,9 +276,16 @@ function createHarness(options: { mode?: "tui" | "rpc"; rpcChoice?: string } = {
 			setStatus(key: string, text: string | undefined) {
 				logs.push({ type: "status", key, text });
 			},
-			async select(title: string, selectOptions: string[]) {
-				selectCalls.push({ title, options: [...selectOptions] });
-				logs.push({ type: "select", title, options: [...selectOptions] });
+			async select(title: string, choices: string[]) {
+				selectCalls.push({ title, options: [...choices] });
+				logs.push({ type: "select", title, options: [...choices] });
+				if (selectResults) {
+					if (selectResults.length === 0) throw new Error(`Unexpected UI select call: ${title}`);
+					const next = selectResults.shift();
+					const response = typeof next === "function" ? next(title, [...choices]) : next;
+					if (response instanceof Error) throw response;
+					return response;
+				}
 				return rpcChoice;
 			},
 			async editor(_title: string, _prefill?: string) {
@@ -286,6 +312,9 @@ function createHarness(options: { mode?: "tui" | "rpc"; rpcChoice?: string } = {
 					const maybe = factory(tui, theme, keybindings, done);
 					Promise.resolve(maybe).then((component) => {
 						activeComponent = component;
+						const waiters = componentWaiters;
+						componentWaiters = [];
+						for (const resolve of waiters) resolve(component);
 						componentResolve?.();
 						componentResolve = undefined;
 					});
@@ -364,6 +393,27 @@ function createHarness(options: { mode?: "tui" | "rpc"; rpcChoice?: string } = {
 		await command.handler(`start ${task}`, ctx);
 	}
 
+	async function setup() {
+		const command = registeredCommands.get("trio");
+		assert.ok(command, "/trio command was not registered");
+		await command.handler("setup", ctx);
+	}
+
+	function waitForPicker(previous?: any): Promise<any> {
+		if (activeComponent && activeComponent !== previous) return Promise.resolve(activeComponent);
+		return new Promise((resolve, reject) => {
+			const waiter = (component: any) => {
+				clearTimeout(timer);
+				resolve(component);
+			};
+			const timer = setTimeout(() => {
+				componentWaiters = componentWaiters.filter((entry) => entry !== waiter);
+				reject(new Error("Timed out waiting for Trio picker"));
+			}, 2000);
+			componentWaiters.push(waiter);
+		});
+	}
+
 	async function invokeTool(name: string, params: Record<string, unknown>) {
 		const definition = registeredTools.get(name);
 		assert.ok(definition, `${name} was not registered by workflow startup`);
@@ -439,6 +489,8 @@ function createHarness(options: { mode?: "tui" | "rpc"; rpcChoice?: string } = {
 		selectCalls,
 		fire,
 		start,
+		setup,
+		waitForPicker,
 		invokeDelegate,
 		invokeTool,
 		beginApproval,
@@ -779,4 +831,129 @@ test("Herdr: RPC and inactive wizard retain the original chat interview", async 
 		await h.fire("before_agent_start", { messageType: "user" });
 		assert.equal(h.currentState().planning.replyReceived, true);
 	}
+});
+
+const ASTRA_THINKING_MODEL = {
+	reasoning: true,
+	thinkingLevelMap: { off: null, xhigh: "xhigh", max: "max" },
+};
+const DEEPSEEK_THINKING_MODEL = {
+	reasoning: true,
+	thinkingLevelMap: { off: null, minimal: null, medium: null, max: "max" },
+};
+
+test("Setup selects per-role thinking levels using Pi-supported choices", async (t) => {
+	const configPath = join(agentDir, "trio.json");
+
+	await t.test("TUI setup saves medium/max and an independent reviewer level", async () => {
+		try {
+			const h = createHarness({
+				mode: "tui",
+				modelOptions: { planner: ASTRA_THINKING_MODEL, executor: DEEPSEEK_THINKING_MODEL },
+				selectResults: ["medium", "max", "Use planner as reviewer (prov/planner)", "high"],
+			});
+			const setupPromise = h.setup();
+			const plannerPicker = await h.waitForPicker();
+			for (const character of "planner") plannerPicker.handleInput(character);
+			plannerPicker.handleInput(h.pressedKey("enter"));
+			const executorPicker = await h.waitForPicker(plannerPicker);
+			for (const character of "executor") executorPicker.handleInput(character);
+			executorPicker.handleInput(h.pressedKey("enter"));
+			await setupPromise;
+
+			assert.deepEqual(JSON.parse(readFileSync(configPath, "utf8")), {
+				planner: { provider: "prov", model: "planner", thinkingLevel: "medium" },
+				executor: { provider: "prov", model: "executor", thinkingLevel: "max" },
+				reviewer: { provider: "prov", model: "planner", thinkingLevel: "high" },
+			});
+			assert.equal(h.selectCalls.length, 4);
+			assert.match(h.selectCalls[0].title, /planner thinking level \(prov\/planner\)/);
+			assert.deepEqual(h.selectCalls[0].options, ["No override", "minimal", "low", "medium", "high", "xhigh", "max"]);
+			assert.match(h.selectCalls[1].title, /executor thinking level \(prov\/executor\)/);
+			assert.deepEqual(h.selectCalls[1].options, ["No override", "low", "high", "max"]);
+			assert.equal(h.selectCalls[2].title, "Trio setup: choose the reviewer");
+			assert.match(h.selectCalls[3].title, /reviewer thinking level \(prov\/planner\)/);
+			assert.deepEqual(h.selectCalls[3].options, ["No override", "minimal", "low", "medium", "high", "xhigh", "max"]);
+			const completion = h.logs.find((entry) => entry.type === "notify" && String(entry.message).includes("Trio setup complete"));
+			assert.ok(completion);
+			assert.match(String(completion.message), /Planner: prov\/planner \(thinking: medium\)/);
+			assert.match(String(completion.message), /Executor: prov\/executor \(thinking: max\)/);
+			assert.match(String(completion.message), /Reviewer: prov\/planner \(thinking: high\)/);
+		} finally {
+			writeAdapterConfig(CONFIG);
+		}
+	});
+
+	await t.test("RPC setup preserves explicit off, omits No override, and skips non-reasoning models", async () => {
+		try {
+			const h = createHarness({
+				mode: "rpc",
+				modelOptions: { planner: ASTRA_THINKING_MODEL, executor: DEEPSEEK_THINKING_MODEL, other: { reasoning: true } },
+				selectResults: [
+					(_title, choices) => choices.find((choice) => choice.startsWith("prov/other ")),
+					"off",
+					(_title, choices) => choices.find((choice) => choice.startsWith("prov/original ")),
+					"Select a custom reviewer model",
+					(_title, choices) => choices.find((choice) => choice.startsWith("prov/planner ")),
+					"No override",
+				],
+			});
+			await h.setup();
+			const saved = JSON.parse(readFileSync(configPath, "utf8"));
+			assert.deepEqual(saved, {
+				planner: { provider: "prov", model: "other", thinkingLevel: "off" },
+				executor: { provider: "prov", model: "original" },
+				reviewer: { provider: "prov", model: "planner" },
+			});
+			assert.equal("thinkingLevel" in saved.executor, false);
+			assert.equal("thinkingLevel" in saved.reviewer, false);
+			assert.equal(h.selectCalls.length, 6);
+			assert.match(h.selectCalls[1].title, /planner thinking level \(prov\/other\)/);
+			assert.deepEqual(h.selectCalls[1].options, ["No override", "off", "minimal", "low", "medium", "high"]);
+			assert.equal(h.selectCalls.some((call) => /executor thinking level/.test(call.title)), false);
+			assert.equal(h.selectCalls[3].title, "Trio setup: choose the reviewer");
+			assert.match(h.selectCalls[5].title, /reviewer thinking level \(prov\/planner\)/);
+			assert.deepEqual(h.selectCalls[5].options, ["No override", "minimal", "low", "medium", "high", "xhigh", "max"]);
+			const completion = h.logs.find((entry) => entry.type === "notify" && String(entry.message).includes("Trio setup complete"));
+			assert.ok(completion);
+			assert.match(String(completion.message), /Planner: prov\/other \(thinking: off\)/);
+			assert.match(String(completion.message), /Executor: prov\/original \(thinking: no override\)/);
+			assert.match(String(completion.message), /Reviewer: prov\/planner \(thinking: no override\)/);
+		} finally {
+			writeAdapterConfig(CONFIG);
+		}
+	});
+
+	await t.test("Cancelling a thinking-level prompt keeps the existing config intact", async () => {
+		const existing = {
+			planner: { provider: "prov", model: "planner", thinkingLevel: "low", systemPrompt: "keep planner prompt" },
+			executor: { provider: "prov", model: "executor", thinkingLevel: "high" },
+			reviewer: { provider: "prov", model: "reviewer", thinkingLevel: "minimal" },
+			maxReviewRounds: 3,
+		};
+		const existingText = writeAdapterConfig(existing);
+		try {
+			const h = createHarness({
+				mode: "rpc",
+				modelOptions: { planner: ASTRA_THINKING_MODEL, executor: DEEPSEEK_THINKING_MODEL },
+				selectResults: [
+					(_title, choices) => choices.find((choice) => choice.startsWith("prov/planner ")),
+					"medium",
+					(_title, choices) => choices.find((choice) => choice.startsWith("prov/executor ")),
+					"max",
+					"Use planner as reviewer (prov/planner)",
+					undefined,
+				],
+			});
+			await h.setup();
+			assert.equal(readFileSync(configPath, "utf8"), existingText);
+			assert.equal(h.selectCalls.length, 6);
+			assert.match(h.selectCalls[5].title, /reviewer thinking level/);
+			const messages = h.logs.filter((entry) => entry.type === "notify").map((entry) => String(entry.message));
+			assert.equal(messages.some((message) => /Trio setup complete/.test(message)), false);
+			assert.equal(messages.at(-1), "Trio setup cancelled.");
+		} finally {
+			writeAdapterConfig(CONFIG);
+		}
+	});
 });

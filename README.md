@@ -77,11 +77,21 @@ The default is **uncapped** when `maxReviewRounds` is omitted. An explicit value
 /trio start <task>    Same as above
 /trio status          Show phase, planning state, and review rounds used
 /trio config          Show the effective configuration and source paths
-/trio setup           Choose planner, executor, and reviewer models
+/trio setup           Choose planner, executor, and reviewer models and thinking levels
 /trio stop            Abort and restore previous model, thinking level, tools, and status
 ```
 
-`/trio setup` saves the selected three role models to `~/.pi/agent/trio.json` and **replaces** any existing global `trio.json`; back that file up first if you have custom settings. Roles accept optional `thinkingLevel` (Pi 1.10 includes `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`) and `systemPrompt` fields. The optional top-level `maxReviewRounds` field must be an integer between `0` and `20`.
+`/trio setup` selects the three role models and asks for an optional thinking level for each role. It offers only the levels Pi reports as supported for the selected model, plus **No override**, which omits `thinkingLevel` and leaves Pi's behavior unchanged. The reviewer's level is chosen independently even when the reviewer reuses the planner's model, and non-reasoning models skip the thinking-level prompt. Setup saves the resulting configuration to `~/.pi/agent/trio.json` and **replaces** any existing global `trio.json`; back that file up first if you have custom settings.
+
+Configuration files also accept optional per-role `thinkingLevel` (Pi 1.10 includes `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`) and `systemPrompt` fields. The optional top-level `maxReviewRounds` field must be an integer between `0` and `20`. For example, to use `medium` thinking for planning and `max` for execution while leaving the reviewer on Pi's default:
+
+```json
+{
+  "planner": { "provider": "openai-codex", "model": "gpt-6.3-astra", "thinkingLevel": "medium" },
+  "executor": { "provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinkingLevel": "max" },
+  "reviewer": { "provider": "openai-codex", "model": "gpt-6.3-astra" }
+}
+```
 
 A complete global configuration provides a provider and model for all three roles. A project-local `.pi/trio.json` can override models, thinking levels, role prompts, or the review cap, but **only when the project is trusted** (`ctx.isProjectTrusted()`); untrusted project configuration is ignored. Preserve and review project trust decisions before starting a workflow in an untrusted checkout.
 
