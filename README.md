@@ -76,8 +76,10 @@ The default is **uncapped** when `maxReviewRounds` is omitted. An explicit value
 /trio <task>          Start a workflow
 /trio start <task>    Same as above
 /trio status          Show phase, planning state, and review rounds used
-/trio config          Show the effective configuration and source paths
-/trio setup           Choose planner, executor, and reviewer models and thinking levels
+/trio config          Show the effective layered configuration and source paths
+/trio setup           Choose global planner, executor, and reviewer models and thinking levels
+/trio session         Override settings for this Pi session only (interactive menu)
+/trio session clear   Clear all session-only overrides
 /trio stop            Abort and restore previous model, thinking level, tools, and status
 ```
 
@@ -93,9 +95,13 @@ Configuration files also accept optional per-role `thinkingLevel` (Pi 1.10 inclu
 }
 ```
 
-A complete global configuration provides a provider and model for all three roles. A project-local `.pi/trio.json` can override models, thinking levels, role prompts, or the review cap, but **only when the project is trusted** (`ctx.isProjectTrusted()`); untrusted project configuration is ignored. Preserve and review project trust decisions before starting a workflow in an untrusted checkout.
+A complete global configuration provides a provider and model for all three roles. Trio resolves configuration in layers: global `~/.pi/agent/trio.json` defaults, optional trusted project `.pi/trio.json` overrides, then session-only overrides stored in the current Pi session history. Each override layer only needs to specify the fields it changes; omitted fields inherit the layer below. `/trio config` prints the effective configuration, source paths, and any session overrides.
 
-The same conversation — including code, tool results, plans, and review findings — can be sent to every configured role provider, including providers chosen by a trusted project override. Inspect `/trio config` before use, check the reported config paths, and only use providers/credentials approved for that repository.
+A project-local `.pi/trio.json` can override models, thinking levels, role prompts, or the review cap, but **only when the project is trusted** (`ctx.isProjectTrusted()`); untrusted project configuration is ignored. Preserve and review project trust decisions before starting a workflow in an untrusted checkout.
+
+Run `/trio session` to fine-tune only the current Pi session without editing files or affecting other sessions. The interactive menu can override the planner, executor, or reviewer model, its thinking level, and the max review rounds. Choose **Inherit base** to remove an override, **No thinking level (Pi default)** to clear an inherited thinking level for this session, or **Uncapped (no cap)** to clear an inherited review-round cap. Session overrides are stored as branch-local `trio-session-config` entries in that session's history, survive resume/fork, and follow branch navigation; new sessions inherit the global/project defaults. `/trio session clear` removes all overrides for the current branch. Session configuration changes are refused while a Trio workflow is active; stop it first. Running `/trio setup` updates global defaults while existing session overrides remain layered on top until cleared.
+
+The same conversation — including code, tool results, plans, and review findings — can be sent to every configured role provider, including providers chosen by a trusted project or session override. Inspect `/trio config` before use, check the reported config paths and overrides, and only use providers/credentials approved for that repository.
 
 ## Tool permissions and their limits
 

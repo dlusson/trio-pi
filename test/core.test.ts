@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+	TRIO_SESSION_CONFIG_ENTRY,
+	TRIO_SESSION_CONFIG_VERSION,
 	TRIO_STATE_ENTRY,
+	applySessionConfig,
 	getPhaseInstructions,
 	getToolsForPhase,
 	mergeTrioConfig,
+	normalizeSessionConfigPatch,
+	parseSessionConfigEntry,
+	readLatestSessionConfig,
 	readLatestWorkflowState,
 	TRANSITION_TOOLS,
 	type TrioWorkflowState,
@@ -99,6 +105,58 @@ test("rejects invalid configuration", () => {
 		/thinkingLevel/,
 	);
 	assert.throws(() => mergeTrioConfig(TEST_CONFIG, { maxReviewRounds: -1 }, "test config"), /maxReviewRounds/);
+});
+
+test("applies partial session overrides over complete defaults and supports clearing inherited values", () => {
+	const base = mergeTrioConfig(
+		undefined,
+		{
+			planner: { provider: "provider", model: "planner", thinkingLevel: "medium", systemPrompt: "base planner prompt" },
+			executor: { provider: "provider", model: "executor", thinkingLevel: "max" },
+			reviewer: { provider: "provider", model: "reviewer", thinkingLevel: "low" },
+			maxReviewRounds: 5,
+		},
+		"global config",
+	);
+	const effective = applySessionConfig(base, {
+		executor: { model: "other-executor", thinkingLevel: "low" },
+		planner: { thinkingLevel: null },
+		reviewer: { systemPrompt: null },
+		maxReviewRounds: null,
+	});
+
+	assert.equal(effective.planner.provider, "provider");
+	assert.equal(effective.planner.model, "planner");
+	assert.equal(effective.planner.thinkingLevel, undefined);
+	assert.equal(effective.planner.systemPrompt, "base planner prompt");
+	assert.equal(effective.executor.provider, "provider");
+	assert.equal(effective.executor.model, "other-executor");
+	assert.equal(effective.executor.thinkingLevel, "low");
+	assert.equal(effective.reviewer.thinkingLevel, "low");
+	assert.equal(effective.reviewer.systemPrompt, undefined);
+	assert.equal("maxReviewRounds" in effective, false);
+	assert.deepEqual(applySessionConfig(base, {}), base);
+});
+
+test("validates persisted session config entries and reads the latest branch-local overrides", () => {
+	assert.equal(parseSessionConfigEntry({ version: TRIO_SESSION_CONFIG_VERSION, overrides: { maxReviewRounds: 3 } })?.maxReviewRounds, 3);
+	assert.equal(
+		parseSessionConfigEntry({ version: TRIO_SESSION_CONFIG_VERSION, overrides: { executor: { thinkingLevel: null } } })?.executor?.thinkingLevel,
+		null,
+	);
+	assert.equal(parseSessionConfigEntry({ version: TRIO_SESSION_CONFIG_VERSION, overrides: { planner: { thinkingLevel: "enormous" } } }), undefined);
+	assert.equal(parseSessionConfigEntry({ version: 2, overrides: {} }), undefined);
+	assert.equal(parseSessionConfigEntry({ version: TRIO_SESSION_CONFIG_VERSION, overrides: { executor: { provider: "unsafe\nprovider" } } }), undefined);
+	assert.throws(() => normalizeSessionConfigPatch({ maxReviewRounds: 21 }), /maxReviewRounds/);
+
+	const entries = [
+		{ type: "custom", customType: TRIO_SESSION_CONFIG_ENTRY, data: { version: 1, overrides: { executor: { thinkingLevel: "low" } } } },
+		{ type: "custom", customType: TRIO_SESSION_CONFIG_ENTRY, data: { version: 1, overrides: { planner: { thinkingLevel: "high" } } } },
+		{ type: "custom", customType: "other", data: {} },
+		{ type: "custom", customType: TRIO_SESSION_CONFIG_ENTRY, data: { version: 1, overrides: { maxReviewRounds: 99 } } },
+	];
+	assert.deepEqual(readLatestSessionConfig(entries), { planner: { thinkingLevel: "high" } });
+	assert.equal(readLatestSessionConfig([]), undefined);
 });
 
 test("keeps transition tools inactive while Trio is idle", () => {

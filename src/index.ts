@@ -22,12 +22,20 @@ import {
 import { Type } from "typebox";
 import {
 	PLANNING_TOOLS,
+	TRIO_SESSION_CONFIG_ENTRY,
+	TRIO_SESSION_CONFIG_VERSION,
 	TRANSITION_TOOLS,
+	applySessionConfig,
+	hasSessionConfigOverrides,
 	mergeTrioConfig,
+	normalizeSessionConfigPatch,
+	readLatestSessionConfig,
 	sanitizeHandoffText,
 	type ThinkingLevel,
 	type TrioConfig,
+	type TrioConfigPatch,
 	type TrioRoleConfig,
+	type TrioRoleConfigPatch,
 } from "./core.ts";
 import {
 	createTrioController,
@@ -38,6 +46,12 @@ import {
 
 const CONFIG_FILE_NAME = "trio.json";
 const NO_THINKING_OVERRIDE = "No override";
+const SESSION_ROLE_NAMES = ["planner", "executor", "reviewer"] as const;
+const SESSION_ROLE_LABELS: Record<(typeof SESSION_ROLE_NAMES)[number], string> = {
+	planner: "Planner",
+	executor: "Executor",
+	reviewer: "Reviewer",
+};
 const APPROVAL_OPTIONS = ["Approve and execute", "Revise", "Cancel"] as const;
 // Non-TUI selectors start on their first option, so put the safe cancellation default first there.
 const RPC_APPROVAL_OPTIONS = ["Cancel", "Revise", "Approve and execute"] as const;
@@ -50,22 +64,47 @@ function readJsonFile(path: string): unknown {
 	}
 }
 
-function loadConfig(ctx: ExtensionContext): { config: TrioConfig | undefined; paths: string[] } {
-	let config: TrioConfig | undefined;
+interface LoadedTrioConfig {
+	config: TrioConfig | undefined;
+	baseConfig: TrioConfig | undefined;
+	paths: string[];
+	sessionOverrides: TrioConfigPatch;
+}
+
+function loadConfig(ctx: ExtensionContext): LoadedTrioConfig {
+	let baseConfig: TrioConfig | undefined;
 	const paths: string[] = [];
 	const globalPath = join(getAgentDir(), CONFIG_FILE_NAME);
 	const projectPath = join(ctx.cwd, CONFIG_DIR_NAME, CONFIG_FILE_NAME);
 
 	if (existsSync(globalPath)) {
-		config = mergeTrioConfig(undefined, readJsonFile(globalPath), globalPath);
+		baseConfig = mergeTrioConfig(undefined, readJsonFile(globalPath), globalPath);
 		paths.push(globalPath);
 	}
 	if (ctx.isProjectTrusted() && existsSync(projectPath)) {
-		config = mergeTrioConfig(config, readJsonFile(projectPath), projectPath);
+		baseConfig = mergeTrioConfig(baseConfig, readJsonFile(projectPath), projectPath);
 		paths.push(projectPath);
 	}
 
-	return { config, paths };
+	const sessionOverrides = readLatestSessionConfig(ctx.sessionManager.getBranch()) ?? {};
+	const hasSessionOverrides = hasSessionConfigOverrides(sessionOverrides);
+	if (baseConfig && hasSessionOverrides) paths.push("session history (current branch)");
+	const config = baseConfig && hasSessionOverrides ? applySessionConfig(baseConfig, sessionOverrides) : baseConfig;
+	return { config, baseConfig, paths, sessionOverrides };
+}
+
+function formatConfigDetails(loaded: LoadedTrioConfig): string {
+	if (!loaded.config) {
+		const pending = hasSessionConfigOverrides(loaded.sessionOverrides)
+			? "\nSession overrides exist but need a complete global or project configuration first."
+			: "";
+		return `Trio is not configured. Run /trio setup. Config will be saved to ${join(getAgentDir(), CONFIG_FILE_NAME)}.${pending}`;
+	}
+	const sources = loaded.paths.length > 0 ? loaded.paths.join(", ") : "current session";
+	const overrides = hasSessionConfigOverrides(loaded.sessionOverrides)
+		? `\nSession overrides (this session only):\n${JSON.stringify(loaded.sessionOverrides, null, 2)}`
+		: "\nSession overrides: none";
+	return `Trio config (${sources}):\n${JSON.stringify(loaded.config, null, 2)}${overrides}`;
 }
 
 function modelKey(model: Model<any>): string {
@@ -259,6 +298,241 @@ export default function trioExtension(pi: ExtensionAPI) {
 		return config;
 	}
 
+	function applyLoadedConfig(loaded: LoadedTrioConfig): LoadedTrioConfig {
+		config = loaded.config;
+		configPaths = loaded.paths;
+		return loaded;
+	}
+
+	function refreshConfig(ctx: ExtensionContext): LoadedTrioConfig {
+		return applyLoadedConfig(loadConfig(ctx));
+	}
+
+	function persistSessionOverrides(ctx: ExtensionContext, overrides: TrioConfigPatch): LoadedTrioConfig {
+		const normalized = normalizeSessionConfigPatch(overrides, "session config");
+		pi.appendEntry(TRIO_SESSION_CONFIG_ENTRY, {
+			version: TRIO_SESSION_CONFIG_VERSION,
+			overrides: normalized,
+		});
+		return refreshConfig(ctx);
+	}
+
+	function pruneSessionRolePatch(
+		overrides: TrioConfigPatch,
+		role: (typeof SESSION_ROLE_NAMES)[number],
+	): void {
+		const rolePatch = overrides[role];
+		if (rolePatch && Object.keys(rolePatch).length === 0) delete overrides[role];
+	}
+
+	async function chooseSessionModel(
+		ctx: ExtensionContext,
+		models: Model<any>[],
+		title: string,
+		inheritLabel: string,
+		currentKey: string,
+	): Promise<{ kind: "inherit" } | { kind: "model"; model: Model<any> } | undefined> {
+		const sorted = [...models].sort((left, right) => modelKey(left).localeCompare(modelKey(right)));
+		const optionToChoice = new Map<string, { kind: "inherit" } | { kind: "model"; model: Model<any> }>();
+		optionToChoice.set(inheritLabel, { kind: "inherit" });
+		for (const model of sorted) optionToChoice.set(formatModelOption(model, currentKey), { kind: "model", model });
+		const selected = await ctx.ui.select(title, [...optionToChoice.keys()]);
+		return selected === undefined ? undefined : optionToChoice.get(selected);
+	}
+
+	async function editSessionRoleModel(
+		ctx: ExtensionContext,
+		loaded: LoadedTrioConfig,
+		role: (typeof SESSION_ROLE_NAMES)[number],
+	): Promise<LoadedTrioConfig> {
+		const base = loaded.baseConfig;
+		const effective = loaded.config;
+		if (!base || !effective) return loaded;
+		const models = await ctx.modelRegistry.getAvailable();
+		if (models.length === 0) {
+			ctx.ui.notify("No authenticated models are available. Configure a model with /login first.", "error");
+			return loaded;
+		}
+		const baseRole = base[role];
+		const effectiveRole = effective[role];
+		const inheritLabel = `Inherit base model (${baseRole.provider}/${baseRole.model})`;
+		const choice = await chooseSessionModel(
+			ctx,
+			models,
+			`Trio session: choose the ${role} model override`,
+			inheritLabel,
+			`${effectiveRole.provider}/${effectiveRole.model}`,
+		);
+		if (!choice) return loaded;
+		const next: TrioConfigPatch = JSON.parse(JSON.stringify(loaded.sessionOverrides)) as TrioConfigPatch;
+		const rolePatch: TrioRoleConfigPatch = next[role] ?? {};
+		if (choice.kind === "inherit") {
+			delete rolePatch.provider;
+			delete rolePatch.model;
+		} else {
+			rolePatch.provider = choice.model.provider;
+			rolePatch.model = choice.model.id;
+			if (rolePatch.thinkingLevel !== undefined && rolePatch.thinkingLevel !== null) {
+				const supported = getSupportedThinkingLevels(choice.model);
+				if (!supported.includes(rolePatch.thinkingLevel)) delete rolePatch.thinkingLevel;
+			}
+		}
+		next[role] = rolePatch;
+		pruneSessionRolePatch(next, role);
+		const updated = persistSessionOverrides(ctx, next);
+		ctx.ui.notify(
+			choice.kind === "inherit"
+				? `Trio session ${role} model override cleared; inheriting base model.`
+				: `Trio session ${role} model override set to ${choice.model.provider}/${choice.model.id}.`,
+			"info",
+		);
+		return updated;
+	}
+
+	async function editSessionRoleThinking(
+		ctx: ExtensionContext,
+		loaded: LoadedTrioConfig,
+		role: (typeof SESSION_ROLE_NAMES)[number],
+	): Promise<LoadedTrioConfig> {
+		const base = loaded.baseConfig;
+		const effective = loaded.config;
+		if (!base || !effective) return loaded;
+		const baseRole = base[role];
+		const effectiveRole = effective[role];
+		const model = ctx.modelRegistry.find(effectiveRole.provider, effectiveRole.model);
+		if (!model) {
+			ctx.ui.notify(`Configured Trio model not found: ${effectiveRole.provider}/${effectiveRole.model}`, "error");
+			return loaded;
+		}
+		const inheritLabel = `Inherit base thinking level (${baseRole.thinkingLevel ?? "no override"})`;
+		const noLevelLabel = "No thinking level (Pi default)";
+		const optionToChoice = new Map<string, "inherit" | "clear" | ThinkingLevel>([
+			[inheritLabel, "inherit"],
+			[noLevelLabel, "clear"],
+		]);
+		for (const level of getSupportedThinkingLevels(model)) {
+			optionToChoice.set(String(level), level as ThinkingLevel);
+		}
+		const selected = await ctx.ui.select(
+			`Trio session: choose the ${role} thinking level override (${effectiveRole.provider}/${effectiveRole.model})`,
+			[...optionToChoice.keys()],
+		);
+		const choice = selected === undefined ? undefined : optionToChoice.get(selected);
+		if (!choice) return loaded;
+		const next: TrioConfigPatch = JSON.parse(JSON.stringify(loaded.sessionOverrides)) as TrioConfigPatch;
+		const rolePatch: TrioRoleConfigPatch = next[role] ?? {};
+		if (choice === "inherit") delete rolePatch.thinkingLevel;
+		else if (choice === "clear") rolePatch.thinkingLevel = null;
+		else rolePatch.thinkingLevel = choice;
+		next[role] = rolePatch;
+		pruneSessionRolePatch(next, role);
+		const updated = persistSessionOverrides(ctx, next);
+		ctx.ui.notify(
+			choice === "inherit"
+				? `Trio session ${role} thinking override cleared; inheriting base thinking level.`
+				: choice === "clear"
+					? `Trio session ${role} thinking set to Pi default for this session.`
+					: `Trio session ${role} thinking override set to ${choice}.`,
+			"info",
+		);
+		return updated;
+	}
+
+	async function editSessionMaxReviewRounds(
+		ctx: ExtensionContext,
+		loaded: LoadedTrioConfig,
+	): Promise<LoadedTrioConfig> {
+		if (!loaded.baseConfig || !loaded.config) return loaded;
+		const baseCap = loaded.baseConfig.maxReviewRounds;
+		const effectiveCap = loaded.config.maxReviewRounds;
+		const optionToChoice = new Map<string, "inherit" | number | null>([
+			[`Inherit base review-round cap (${baseCap ?? "uncapped"})`, "inherit"],
+			["Uncapped (no cap)", null],
+		]);
+		for (let index = 0; index <= 20; index++) optionToChoice.set(String(index), index);
+		const selected = await ctx.ui.select(
+			`Trio session: choose the max review rounds override (current: ${effectiveCap ?? "uncapped"})`,
+			[...optionToChoice.keys()],
+		);
+		if (selected === undefined || !optionToChoice.has(selected)) return loaded;
+		const choice = optionToChoice.get(selected) as "inherit" | number | null;
+		const next: TrioConfigPatch = JSON.parse(JSON.stringify(loaded.sessionOverrides)) as TrioConfigPatch;
+		if (choice === "inherit") delete next.maxReviewRounds;
+		else if (choice === null) next.maxReviewRounds = null;
+		else next.maxReviewRounds = choice;
+		const updated = persistSessionOverrides(ctx, next);
+		ctx.ui.notify(
+			choice === "inherit"
+				? "Trio session review-round cap override cleared; inheriting base cap."
+				: choice === null
+					? "Trio session review-round cap set to uncapped."
+					: `Trio session review-round cap override set to ${choice}.`,
+			"info",
+		);
+		return updated;
+	}
+
+	async function runSessionConfigMenu(ctx: ExtensionContext): Promise<void> {
+		if (!ctx.hasUI) {
+			ctx.ui.notify("Trio session configuration needs an interactive UI. Run /trio session in the TUI, or use /trio session clear.", "error");
+			return;
+		}
+		let loaded = refreshConfig(ctx);
+		if (!loaded.baseConfig) {
+			ctx.ui.notify("Trio is not configured. Run /trio setup first to create the global or project defaults.", "error");
+			return;
+		}
+		while (true) {
+			const current = loaded.config!;
+			const menu: Array<[string, string]> = [];
+			for (const role of SESSION_ROLE_NAMES) {
+				const roleConfig = current[role];
+				menu.push([`${SESSION_ROLE_LABELS[role]} model (current: ${roleConfig.provider}/${roleConfig.model})`, `model:${role}`]);
+				menu.push([`${SESSION_ROLE_LABELS[role]} thinking (current: ${roleConfig.thinkingLevel ?? NO_THINKING_OVERRIDE})`, `thinking:${role}`]);
+			}
+			menu.push([`Max review rounds (current: ${current.maxReviewRounds ?? "uncapped"})`, "rounds"]);
+			menu.push(["Show effective configuration and overrides", "show"]);
+			menu.push(["Clear all session overrides", "clear"]);
+			menu.push(["Done", "done"]);
+			const selected = await ctx.ui.select(
+				"Trio session config — choose a setting to override for this Pi session",
+				menu.map(([label]) => label),
+			);
+			if (selected === undefined) break;
+			const action = menu.find(([label]) => label === selected)?.[1];
+			if (!action || action === "done") break;
+			if (action === "show") {
+				ctx.ui.notify(formatConfigDetails(loaded), "info");
+				continue;
+			}
+			if (action === "clear") {
+				if (!hasSessionConfigOverrides(loaded.sessionOverrides)) {
+					ctx.ui.notify("Trio has no session overrides to clear.", "info");
+					continue;
+				}
+				loaded = persistSessionOverrides(ctx, {});
+				ctx.ui.notify("Trio session overrides cleared; global/project defaults are active again.", "info");
+				continue;
+			}
+			if (action === "rounds") {
+				loaded = await editSessionMaxReviewRounds(ctx, loaded);
+				continue;
+			}
+			const [field, role] = action.split(":") as ["model" | "thinking", (typeof SESSION_ROLE_NAMES)[number]];
+			loaded =
+				field === "model"
+					? await editSessionRoleModel(ctx, loaded, role)
+					: await editSessionRoleThinking(ctx, loaded, role);
+		}
+	}
+
+	function clearSessionOverrides(ctx: ExtensionContext): boolean {
+		const loaded = refreshConfig(ctx);
+		if (!hasSessionConfigOverrides(loaded.sessionOverrides)) return false;
+		persistSessionOverrides(ctx, {});
+		return true;
+	}
+
 	async function runOnboarding(ctx: ExtensionContext): Promise<TrioConfig | undefined> {
 		const configPath = join(getAgentDir(), CONFIG_FILE_NAME);
 		if (!ctx.hasUI) {
@@ -325,20 +599,20 @@ export default function trioExtension(pi: ExtensionAPI) {
 		};
 		mkdirSync(getAgentDir(), { recursive: true });
 		writeFileSync(configPath, `${JSON.stringify(selectedConfig, null, 2)}\n`, "utf8");
-		config = selectedConfig;
-		configPaths = [configPath];
+		const loaded = refreshConfig(ctx);
+		const sessionNote = hasSessionConfigOverrides(loaded.sessionOverrides)
+			? "\nSession overrides remain active for this session; run /trio config to see the effective configuration."
+			: "";
 		ctx.ui.notify(
-			`Trio setup complete.\nPlanner: ${formatRoleSummary(selectedConfig.planner)}\nExecutor: ${formatRoleSummary(selectedConfig.executor)}\nReviewer: ${formatRoleSummary(selectedConfig.reviewer)}\nSaved to ${configPath}. Edit the configuration there or run /trio setup again.`,
+			`Trio setup complete.\nPlanner: ${formatRoleSummary(selectedConfig.planner)}\nExecutor: ${formatRoleSummary(selectedConfig.executor)}\nReviewer: ${formatRoleSummary(selectedConfig.reviewer)}\nSaved to ${configPath}. Edit the configuration there or run /trio setup again.${sessionNote}`,
 			"info",
 		);
-		return selectedConfig;
+		return loaded.config ?? selectedConfig;
 	}
 
 	async function ensureConfigured(ctx: ExtensionContext): Promise<TrioConfig | undefined> {
-		const loaded = loadConfig(ctx);
-		config = loaded.config;
-		configPaths = loaded.paths;
-		if (config) return config;
+		const loaded = refreshConfig(ctx);
+		if (loaded.config) return loaded.config;
 		return runOnboarding(ctx);
 	}
 
@@ -723,14 +997,17 @@ export default function trioExtension(pi: ExtensionAPI) {
 	pi.registerCommand("trio", {
 		description: "Run an explicit planner → executor → reviewer workflow",
 		getArgumentCompletions(prefix) {
-			const items = ["status", "config", "setup", "stop", "start "].map((value) => ({ value, label: value }));
+			const items = ["status", "config", "setup", "session", "session clear", "stop", "start "].map((value) => ({
+				value,
+				label: value,
+			}));
 			const filtered = items.filter((item) => item.value.startsWith(prefix));
 			return filtered.length > 0 ? filtered : null;
 		},
 		handler: async (args, ctx) => {
 			const input = args.trim();
 			if (!input) {
-				ctx.ui.notify("Usage: /trio <task> | /trio status | /trio config | /trio setup | /trio stop", "info");
+				ctx.ui.notify("Usage: /trio <task> | /trio status | /trio config | /trio setup | /trio session [clear] | /trio stop", "info");
 				return;
 			}
 
@@ -752,17 +1029,40 @@ export default function trioExtension(pi: ExtensionAPI) {
 			}
 
 			if (input === "config") {
-				const loaded = loadConfig(ctx);
-				config = loaded.config;
-				configPaths = loaded.paths;
-				if (!config) {
-					ctx.ui.notify(
-						`Trio is not configured. Run /trio setup. Config will be saved to ${join(getAgentDir(), CONFIG_FILE_NAME)}.`,
-						"info",
-					);
+				try {
+					const loaded = refreshConfig(ctx);
+					ctx.ui.notify(formatConfigDetails(loaded), "info");
+				} catch (error) {
+					ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+				}
+				return;
+			}
+
+			if (input === "session" || input.startsWith("session ")) {
+				if (controller.getState()?.active) {
+					ctx.ui.notify("Stop the active Trio workflow before changing its configuration.", "warning");
 					return;
 				}
-				ctx.ui.notify(`Trio config (${configPaths.join(", ")}):\n${JSON.stringify(config, null, 2)}`, "info");
+				const action = input.slice("session".length).trim();
+				try {
+					if (action === "clear") {
+						const cleared = clearSessionOverrides(ctx);
+						ctx.ui.notify(
+							cleared
+								? "Trio session overrides cleared; global/project defaults are active again."
+								: "Trio has no session overrides to clear.",
+							"info",
+						);
+						return;
+					}
+					if (action !== "") {
+						ctx.ui.notify("Usage: /trio session | /trio session clear", "info");
+						return;
+					}
+					await runSessionConfigMenu(ctx);
+				} catch (error) {
+					ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+				}
 				return;
 			}
 
@@ -836,6 +1136,13 @@ export default function trioExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_tree", async (_event, ctx) => {
+		try {
+			refreshConfig(ctx);
+		} catch (error) {
+			ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+			config = undefined;
+			configPaths = [];
+		}
 		await controller.handleSessionTree(ctx);
 	});
 
@@ -845,9 +1152,7 @@ export default function trioExtension(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		try {
-			const loaded = loadConfig(ctx);
-			config = loaded.config;
-			configPaths = loaded.paths;
+			refreshConfig(ctx);
 		} catch (error) {
 			ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 			config = undefined;

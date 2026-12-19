@@ -1,5 +1,7 @@
 export const TRIO_STATE_ENTRY = "trio-workflow";
 export const TRIO_STATE_VERSION = 2;
+export const TRIO_SESSION_CONFIG_ENTRY = "trio-session-config";
+export const TRIO_SESSION_CONFIG_VERSION = 1;
 
 export const TRANSITION_TOOLS = {
 	delegate: "trio_delegate_to_executor",
@@ -38,6 +40,20 @@ export interface TrioConfig {
 	executor: TrioRoleConfig;
 	reviewer: TrioRoleConfig;
 	maxReviewRounds?: number;
+}
+
+export interface TrioRoleConfigPatch {
+	provider?: string;
+	model?: string;
+	thinkingLevel?: ThinkingLevel | null;
+	systemPrompt?: string | null;
+}
+
+export interface TrioConfigPatch {
+	planner?: TrioRoleConfigPatch;
+	executor?: TrioRoleConfigPatch;
+	reviewer?: TrioRoleConfigPatch;
+	maxReviewRounds?: number | null;
 }
 
 export interface ModelReference {
@@ -346,6 +362,96 @@ export function mergeTrioConfig(base: TrioConfig | undefined, value: unknown, so
 		executor: readRoleConfig(value.executor, base?.executor, `${source}.executor`),
 		reviewer: readRoleConfig(value.reviewer, base?.reviewer, `${source}.reviewer`),
 		...(maxReviewRounds === undefined ? {} : { maxReviewRounds: maxReviewRounds as number }),
+	};
+}
+
+function normalizeSessionRolePatch(value: unknown, label: string): TrioRoleConfigPatch {
+	if (!isRecord(value)) throw new Error(`${label} must be an object`);
+	const result: TrioRoleConfigPatch = {};
+	if (value.provider !== undefined) {
+		if (typeof value.provider !== "string" || value.provider.trim() === "") {
+			throw new Error(`${label}.provider must be a non-empty string`);
+		}
+		result.provider = assertSafeIdentifier(value.provider.trim(), `${label}.provider`);
+	}
+	if (value.model !== undefined) {
+		if (typeof value.model !== "string" || value.model.trim() === "") {
+			throw new Error(`${label}.model must be a non-empty string`);
+		}
+		result.model = assertSafeIdentifier(value.model.trim(), `${label}.model`);
+	}
+	if (value.thinkingLevel !== undefined) {
+		if (value.thinkingLevel === null) {
+			result.thinkingLevel = null;
+		} else if (typeof value.thinkingLevel === "string" && THINKING_LEVELS.has(value.thinkingLevel as ThinkingLevel)) {
+			result.thinkingLevel = value.thinkingLevel as ThinkingLevel;
+		} else {
+			throw new Error(`${label}.thinkingLevel must be one of ${Array.from(THINKING_LEVELS).join(", ")} or null`);
+		}
+	}
+	if (value.systemPrompt !== undefined) {
+		if (value.systemPrompt === null) {
+			result.systemPrompt = null;
+		} else if (typeof value.systemPrompt === "string") {
+			result.systemPrompt = value.systemPrompt;
+		} else {
+			throw new Error(`${label}.systemPrompt must be a string or null`);
+		}
+	}
+	return result;
+}
+
+export function normalizeSessionConfigPatch(value: unknown, source = "session config"): TrioConfigPatch {
+	if (!isRecord(value)) throw new Error(`${source} must contain a JSON object`);
+	const result: TrioConfigPatch = {};
+	for (const role of ["planner", "executor", "reviewer"] as const) {
+		if (value[role] === undefined) continue;
+		const rolePatch = normalizeSessionRolePatch(value[role], `${source}.${role}`);
+		if (Object.keys(rolePatch).length > 0) result[role] = rolePatch;
+	}
+	if (value.maxReviewRounds !== undefined) {
+		if (value.maxReviewRounds === null) {
+			result.maxReviewRounds = null;
+		} else if (
+			Number.isInteger(value.maxReviewRounds) &&
+			(value.maxReviewRounds as number) >= 0 &&
+			(value.maxReviewRounds as number) <= 20
+		) {
+			result.maxReviewRounds = value.maxReviewRounds as number;
+		} else {
+			throw new Error(`${source}.maxReviewRounds must be an integer between 0 and 20 or null`);
+		}
+	}
+	return result;
+}
+
+export function hasSessionConfigOverrides(patch: TrioConfigPatch): boolean {
+	return Object.keys(patch).length > 0;
+}
+
+function applySessionRolePatch(base: TrioRoleConfig, patch: TrioRoleConfigPatch | undefined): TrioRoleConfig {
+	if (!patch) return { ...base };
+	const provider = patch.provider ?? base.provider;
+	const model = patch.model ?? base.model;
+	const thinkingLevel = patch.thinkingLevel === null ? undefined : (patch.thinkingLevel ?? base.thinkingLevel);
+	const systemPrompt = patch.systemPrompt === null ? undefined : (patch.systemPrompt ?? base.systemPrompt);
+	return {
+		provider,
+		model,
+		...(thinkingLevel === undefined ? {} : { thinkingLevel }),
+		...(systemPrompt === undefined ? {} : { systemPrompt }),
+	};
+}
+
+export function applySessionConfig(base: TrioConfig, value: unknown): TrioConfig {
+	const patch = normalizeSessionConfigPatch(value, "session config");
+	const maxReviewRounds =
+		patch.maxReviewRounds === null ? undefined : (patch.maxReviewRounds ?? base.maxReviewRounds);
+	return {
+		planner: applySessionRolePatch(base.planner, patch.planner),
+		executor: applySessionRolePatch(base.executor, patch.executor),
+		reviewer: applySessionRolePatch(base.reviewer, patch.reviewer),
+		...(maxReviewRounds === undefined ? {} : { maxReviewRounds }),
 	};
 }
 
@@ -941,6 +1047,27 @@ export function readLatestWorkflowState(
 	for (const entry of entries) {
 		if (entry.type !== "custom" || entry.customType !== TRIO_STATE_ENTRY) continue;
 		const parsed = parsePersistedWorkflowState(entry.data);
+		if (parsed) latest = parsed;
+	}
+	return latest;
+}
+
+export function parseSessionConfigEntry(value: unknown): TrioConfigPatch | undefined {
+	if (!isRecord(value) || value.version !== TRIO_SESSION_CONFIG_VERSION || !isRecord(value.overrides)) return undefined;
+	try {
+		return normalizeSessionConfigPatch(value.overrides, "session config");
+	} catch {
+		return undefined;
+	}
+}
+
+export function readLatestSessionConfig(
+	entries: Array<{ type?: string; customType?: string; data?: unknown }>,
+): TrioConfigPatch | undefined {
+	let latest: TrioConfigPatch | undefined;
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== TRIO_SESSION_CONFIG_ENTRY) continue;
+		const parsed = parseSessionConfigEntry(entry.data);
 		if (parsed) latest = parsed;
 	}
 	return latest;

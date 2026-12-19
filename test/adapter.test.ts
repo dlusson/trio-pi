@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import test, { after } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
+	TRIO_SESSION_CONFIG_ENTRY,
 	TRIO_STATE_ENTRY,
 	formatExecutorHandoff,
 	formatHandoffContent,
@@ -186,6 +187,7 @@ function createHarness(options: {
 	rpcChoice?: string;
 	selectResults?: SelectResponse[];
 	modelOptions?: Record<string, Record<string, unknown>>;
+	initialEntries?: Array<Record<string, unknown>>;
 } = {}) {
 	const mode = options.mode ?? "tui";
 	const rpcChoice = options.rpcChoice ?? "Cancel";
@@ -201,7 +203,9 @@ function createHarness(options: {
 	}
 
 	const logs: Array<Record<string, unknown>> = [];
-	const entries: Array<Record<string, unknown>> = [];
+	const entries: Array<Record<string, unknown>> = options.initialEntries
+		? options.initialEntries.map((entry) => structuredClone(entry))
+		: [];
 	const handlers = new Map<string, Array<(...args: any[]) => any>>();
 	const registeredTools = new Map<string, any>();
 	const registeredCommands = new Map<string, any>();
@@ -399,6 +403,24 @@ function createHarness(options: {
 		await command.handler("setup", ctx);
 	}
 
+	async function session(args = "") {
+		const command = registeredCommands.get("trio");
+		assert.ok(command, "/trio command was not registered");
+		await command.handler(args ? `session ${args}` : "session", ctx);
+	}
+
+	async function showConfig() {
+		const command = registeredCommands.get("trio");
+		assert.ok(command, "/trio command was not registered");
+		await command.handler("config", ctx);
+	}
+
+	async function stop() {
+		const command = registeredCommands.get("trio");
+		assert.ok(command, "/trio command was not registered");
+		await command.handler("stop", ctx);
+	}
+
 	function waitForPicker(previous?: any): Promise<any> {
 		if (activeComponent && activeComponent !== previous) return Promise.resolve(activeComponent);
 		return new Promise((resolve, reject) => {
@@ -490,6 +512,9 @@ function createHarness(options: {
 		fire,
 		start,
 		setup,
+		session,
+		showConfig,
+		stop,
 		waitForPicker,
 		invokeDelegate,
 		invokeTool,
@@ -952,6 +977,211 @@ test("Setup selects per-role thinking levels using Pi-supported choices", async 
 			const messages = h.logs.filter((entry) => entry.type === "notify").map((entry) => String(entry.message));
 			assert.equal(messages.some((message) => /Trio setup complete/.test(message)), false);
 			assert.equal(messages.at(-1), "Trio setup cancelled.");
+		} finally {
+			writeAdapterConfig(CONFIG);
+		}
+	});
+});
+
+const SESSION_BASE_CONFIG = {
+	planner: { provider: "prov", model: "planner", thinkingLevel: "high" },
+	executor: { provider: "prov", model: "executor", thinkingLevel: "max" },
+	reviewer: { provider: "prov", model: "reviewer", thinkingLevel: "low" },
+	maxReviewRounds: 5,
+};
+
+function effectiveConfigFromMessage(message: unknown): any {
+	const text = String(message);
+	const match = text.match(/^Trio config \([^\n]*\):\n([\s\S]*?)\nSession overrides/);
+	assert.ok(match, `unexpected config notification: ${text}`);
+	return JSON.parse(match[1]);
+}
+
+function lastConfigMessage(h: ReturnType<typeof createHarness>): string {
+	const entry = h.logs
+		.filter((item) => item.type === "notify" && String(item.message).startsWith("Trio config ("))
+		.at(-1);
+	assert.ok(entry, "no Trio config notification");
+	return String(entry.message);
+}
+
+test("Session configuration overrides layer over defaults, apply to workflows, and persist in session history", async (t) => {
+	await t.test("Session menu edits thinking and review cap and workflow uses effective values", async () => {
+		writeAdapterConfig(SESSION_BASE_CONFIG);
+		try {
+			const h = createHarness({
+				mode: "tui",
+				modelOptions: { planner: ASTRA_THINKING_MODEL, executor: DEEPSEEK_THINKING_MODEL },
+				selectResults: [
+					(_title, choices) => choices.find((choice) => choice.startsWith("Executor thinking ")),
+					"low",
+					(_title, choices) => choices.find((choice) => choice.startsWith("Planner thinking ")),
+					"No thinking level (Pi default)",
+					(_title, choices) => choices.find((choice) => choice.startsWith("Max review rounds ")),
+					"3",
+					(_title, choices) => choices.find((choice) => choice === "Show effective configuration and overrides"),
+					"Done",
+				],
+			});
+			await h.session();
+
+			const sessionEntries = h.entries.filter((entry) => entry.customType === TRIO_SESSION_CONFIG_ENTRY);
+			assert.equal(sessionEntries.length, 3);
+			assert.deepEqual(sessionEntries.at(-1)?.data, {
+				version: 1,
+				overrides: {
+					planner: { thinkingLevel: null },
+					executor: { thinkingLevel: "low" },
+					maxReviewRounds: 3,
+				},
+			});
+			const executorThinkingCall = h.selectCalls.find((call) => /executor thinking level override/.test(call.title));
+			assert.deepEqual(executorThinkingCall?.options, [
+				"Inherit base thinking level (max)",
+				"No thinking level (Pi default)",
+				"low",
+				"high",
+				"max",
+			]);
+			const plannerThinkingCall = h.selectCalls.find((call) => /planner thinking level override/.test(call.title));
+			assert.deepEqual(plannerThinkingCall?.options, [
+				"Inherit base thinking level (high)",
+				"No thinking level (Pi default)",
+				"minimal",
+				"low",
+				"medium",
+				"high",
+				"xhigh",
+				"max",
+			]);
+			const shown = lastConfigMessage(h);
+			assert.match(shown, /session history \(current branch\)/);
+			assert.deepEqual(effectiveConfigFromMessage(shown), {
+				planner: { provider: "prov", model: "planner" },
+				executor: { provider: "prov", model: "executor", thinkingLevel: "low" },
+				reviewer: { provider: "prov", model: "reviewer", thinkingLevel: "low" },
+				maxReviewRounds: 3,
+			});
+			assert.match(shown, /"thinkingLevel": null/);
+
+			await h.start("Add CSV export to the orders table.");
+			const callsBefore = h.selectCalls.length;
+			await h.session();
+			assert.equal(h.selectCalls.length, callsBefore, "active workflow must block session configuration edits");
+			assert.match(String(h.logs.at(-1)?.message), /Stop the active Trio workflow/);
+
+			const { resultPromise, component } = await h.beginApproval(handoffParams());
+			const rendered = component.render(120).join("\n");
+			assert.match(rendered, /Destination: prov\/executor \(thinking: low\)/);
+			component.handleInput(h.pressedKey("up"));
+			component.handleInput(h.pressedKey("up"));
+			component.handleInput(h.pressedKey("enter"));
+			const result = await resultPromise;
+			assert.equal(result.details.executed, true);
+			assert.ok(h.logs.some((entry) => entry.type === "setThinkingLevel" && entry.level === "low"));
+
+			await h.stop();
+			await h.session("clear");
+			assert.deepEqual(
+				h.entries.filter((entry) => entry.customType === TRIO_SESSION_CONFIG_ENTRY).at(-1)?.data,
+				{ version: 1, overrides: {} },
+			);
+			await h.showConfig();
+			assert.deepEqual(effectiveConfigFromMessage(lastConfigMessage(h)), SESSION_BASE_CONFIG);
+		} finally {
+			writeAdapterConfig(CONFIG);
+		}
+	});
+
+	await t.test("Session overrides restore from history, follow branch changes, and clear from menu or command", async () => {
+		writeAdapterConfig(SESSION_BASE_CONFIG);
+		try {
+			const overrideEntry = {
+				type: "custom",
+				customType: TRIO_SESSION_CONFIG_ENTRY,
+				data: { version: 1, overrides: { executor: { thinkingLevel: "low" }, maxReviewRounds: null } },
+			};
+			const h = createHarness({
+				mode: "rpc",
+				modelOptions: { planner: ASTRA_THINKING_MODEL, executor: DEEPSEEK_THINKING_MODEL },
+				initialEntries: [overrideEntry],
+				selectResults: [
+					(_title, choices) => choices.find((choice) => choice === "Clear all session overrides"),
+					"Done",
+				],
+			});
+			await h.fire("session_start");
+			await h.showConfig();
+			let message = lastConfigMessage(h);
+			assert.match(message, /session history \(current branch\)/);
+			assert.deepEqual(effectiveConfigFromMessage(message), {
+				planner: { provider: "prov", model: "planner", thinkingLevel: "high" },
+				executor: { provider: "prov", model: "executor", thinkingLevel: "low" },
+				reviewer: { provider: "prov", model: "reviewer", thinkingLevel: "low" },
+			});
+
+			await h.session();
+			assert.deepEqual(
+				h.entries.filter((entry) => entry.customType === TRIO_SESSION_CONFIG_ENTRY).at(-1)?.data,
+				{ version: 1, overrides: {} },
+			);
+			await h.showConfig();
+			message = lastConfigMessage(h);
+			assert.deepEqual(effectiveConfigFromMessage(message), SESSION_BASE_CONFIG);
+			assert.match(message, /Session overrides: none/);
+
+			h.entries.splice(0, h.entries.length, structuredClone(overrideEntry));
+			await h.fire("session_tree");
+			await h.showConfig();
+			assert.equal(effectiveConfigFromMessage(lastConfigMessage(h)).executor.thinkingLevel, "low");
+
+			await h.session("clear");
+			assert.deepEqual(
+				h.entries.filter((entry) => entry.customType === TRIO_SESSION_CONFIG_ENTRY).at(-1)?.data,
+				{ version: 1, overrides: {} },
+			);
+			h.entries.splice(0, h.entries.length);
+			await h.fire("session_tree");
+			await h.showConfig();
+			assert.deepEqual(effectiveConfigFromMessage(lastConfigMessage(h)), SESSION_BASE_CONFIG);
+		} finally {
+			writeAdapterConfig(CONFIG);
+		}
+	});
+
+	await t.test("Session model overrides can be set and inherited back to the base model", async () => {
+		writeAdapterConfig(SESSION_BASE_CONFIG);
+		try {
+			const h = createHarness({
+				mode: "rpc",
+				modelOptions: { planner: ASTRA_THINKING_MODEL, executor: DEEPSEEK_THINKING_MODEL },
+				selectResults: [
+					(_title, choices) => choices.find((choice) => choice.startsWith("Planner model ")),
+					(_title, choices) => choices.find((choice) => choice.startsWith("prov/other ")),
+					"Done",
+					(_title, choices) => choices.find((choice) => choice.startsWith("Planner model ")),
+					"Inherit base model (prov/planner)",
+					"Done",
+				],
+			});
+			await h.session();
+			const modelPicker = h.selectCalls.find((call) => /choose the planner model override/.test(call.title));
+			assert.ok(modelPicker?.options.includes("Inherit base model (prov/planner)"));
+			assert.ok(modelPicker?.options.some((choice) => choice.startsWith("prov/other ")));
+			assert.deepEqual(
+				h.entries.filter((entry) => entry.customType === TRIO_SESSION_CONFIG_ENTRY).at(-1)?.data,
+				{ version: 1, overrides: { planner: { provider: "prov", model: "other" } } },
+			);
+			await h.showConfig();
+			assert.equal(effectiveConfigFromMessage(lastConfigMessage(h)).planner.model, "other");
+
+			await h.session();
+			assert.deepEqual(
+				h.entries.filter((entry) => entry.customType === TRIO_SESSION_CONFIG_ENTRY).at(-1)?.data,
+				{ version: 1, overrides: {} },
+			);
+			await h.showConfig();
+			assert.deepEqual(effectiveConfigFromMessage(lastConfigMessage(h)), SESSION_BASE_CONFIG);
 		} finally {
 			writeAdapterConfig(CONFIG);
 		}
